@@ -8,7 +8,9 @@
 package payment
 
 import (
+	"context"
 	"log/slog"
+	"math/big"
 
 	"github.com/islu/x402-facilitator/internal/domain/payment"
 	"github.com/islu/x402-facilitator/internal/domain/ratelimit"
@@ -34,6 +36,7 @@ type Service struct {
 	policy      payment.Policy
 	logger      *slog.Logger
 	settlements *settlementLog
+	labels      kindLabels
 }
 
 func NewService(
@@ -51,6 +54,9 @@ func NewService(
 		policy:      policy,
 		logger:      logger.With("service", "payment"),
 		settlements: newSettlementLog(),
+		// Kinds are registered when the processor is built, before this runs,
+		// and do not change while the process lives.
+		labels: newKindLabels(processor.Supported(context.Background())),
 	}
 }
 
@@ -87,6 +93,47 @@ func reasonLabel(reason string) string {
 		return "unknown"
 	}
 	return reason
+}
+
+// logAmount renders an amount for the log. It is digits only, but as long as
+// the caller made it.
+func logAmount(amount *big.Int) string {
+	if amount == nil {
+		return ""
+	}
+	return telemetry.LogValue(amount.String())
+}
+
+// otherLabel stands in for a network or scheme the facilitator does not
+// support.
+const otherLabel = "other"
+
+// kindLabels bounds the network and scheme metric labels to the kinds the
+// processor supports. Both come from the request body, so passing them through
+// would let any caller mint a new time series per request.
+type kindLabels struct {
+	network labelSet
+	scheme  labelSet
+}
+
+func newKindLabels(supported payment.Supported) kindLabels {
+	labels := kindLabels{network: labelSet{}, scheme: labelSet{}}
+	for _, kind := range supported.Kinds {
+		labels.network[kind.Network] = true
+		labels.scheme[kind.Scheme] = true
+	}
+	return labels
+}
+
+// labelSet is the values one label may carry.
+type labelSet map[string]bool
+
+// label returns value if the set holds it, otherLabel if not.
+func (s labelSet) label(value string) string {
+	if s[value] {
+		return value
+	}
+	return otherLabel
 }
 
 func describeMetrics(metrics telemetry.Recorder) {

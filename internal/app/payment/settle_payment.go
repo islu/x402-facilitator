@@ -1,6 +1,7 @@
 package payment
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
@@ -45,23 +46,31 @@ func (s *Service) settle(ctx context.Context, req payment.Request) (payment.Sett
 	meta := payment.ParseMetadata(req)
 
 	if s.rateLimited("settle", meta) {
-		s.logger.WarnContext(ctx, "settle rate limited", "payer", meta.Payer, "network", meta.Network)
+		s.logger.WarnContext(ctx, "settle rate limited",
+			"payer", telemetry.LogValue(meta.Payer), "network", telemetry.LogValue(meta.Network))
 		return payment.SettleResult{}, payment.NewSettlementError(
 			payment.ReasonRateLimited, "too many requests for this payer", meta.Payer, meta.Network, "")
 	}
 
 	if reason, message := s.policy.Check(meta); reason != "" {
 		s.metrics.Inc(metricRejected, telemetry.Labels{
-			"network": meta.Network,
+			"network": s.labels.network.label(meta.Network),
 			"reason":  reason,
 		})
 		s.logger.WarnContext(ctx, "settlement refused by policy",
-			"payer", meta.Payer, "network", meta.Network, "asset", meta.Asset, "amount", meta.Amount, "reason", reason)
+			"payer", telemetry.LogValue(meta.Payer),
+			"network", telemetry.LogValue(meta.Network),
+			"asset", telemetry.LogValue(meta.Asset),
+			"amount", logAmount(meta.Amount),
+			"reason", reason)
 		return payment.SettleResult{}, payment.NewSettlementError(reason, message, meta.Payer, meta.Network, "")
 	}
 
 	s.logger.InfoContext(ctx, "settlement started",
-		"network", meta.Network, "scheme", meta.Scheme, "payer", meta.Payer, "amount", meta.Amount)
+		"network", telemetry.LogValue(meta.Network),
+		"scheme", telemetry.LogValue(meta.Scheme),
+		"payer", telemetry.LogValue(meta.Payer),
+		"amount", logAmount(meta.Amount))
 
 	start := time.Now()
 	result, err := s.processor.Settle(ctx, req)
@@ -73,18 +82,18 @@ func (s *Service) settle(ctx context.Context, req payment.Request) (payment.Sett
 	}
 
 	s.metrics.Inc(metricSettlements, telemetry.Labels{
-		"network": result.Network,
-		"scheme":  meta.Scheme,
+		"network": s.labels.network.label(result.Network),
+		"scheme":  s.labels.scheme.label(meta.Scheme),
 		"success": "true",
 	})
 	s.recordPayer(meta)
 	// The only point where the transaction hash and the payer are both known —
 	// extend here to record settlements in a durable store.
 	s.logger.InfoContext(ctx, "payment settled",
-		"network", result.Network,
-		"scheme", meta.Scheme,
-		"transaction", result.Transaction,
-		"payer", result.Payer,
+		"network", telemetry.LogValue(result.Network),
+		"scheme", telemetry.LogValue(meta.Scheme),
+		"transaction", telemetry.LogValue(result.Transaction),
+		"payer", telemetry.LogValue(result.Payer),
 	)
 
 	return result, nil
@@ -94,29 +103,33 @@ func (s *Service) recordSettleFailure(ctx context.Context, meta payment.Metadata
 	var failed *payment.SettlementError
 	if !errors.As(err, &failed) {
 		s.logger.ErrorContext(ctx, "settlement could not be completed",
-			"network", meta.Network, "scheme", meta.Scheme, "payer", meta.Payer, "error", err)
+			"network", telemetry.LogValue(meta.Network),
+			"scheme", telemetry.LogValue(meta.Scheme),
+			"payer", telemetry.LogValue(meta.Payer),
+			"error", telemetry.LogError(err))
 		return
 	}
 
+	network := cmp.Or(failed.Network, meta.Network)
 	s.metrics.Inc(metricSettlements, telemetry.Labels{
-		"network": cmpOr(failed.Network, meta.Network),
-		"scheme":  meta.Scheme,
+		"network": s.labels.network.label(network),
+		"scheme":  s.labels.scheme.label(meta.Scheme),
 		"success": "false",
 	})
 	s.metrics.Inc(metricSettleFailures, telemetry.Labels{
-		"network": cmpOr(failed.Network, meta.Network),
+		"network": s.labels.network.label(network),
 		"reason":  reasonLabel(failed.Reason),
 	})
 	// Retrying here would re-broadcast a payment that may still land, so the
 	// failure is reported rather than recovered.
 	s.logger.ErrorContext(ctx, "settlement failed",
-		"network", cmpOr(failed.Network, meta.Network),
-		"scheme", meta.Scheme,
-		"payer", cmpOr(failed.Payer, meta.Payer),
-		"reason", failed.Reason,
+		"network", telemetry.LogValue(network),
+		"scheme", telemetry.LogValue(meta.Scheme),
+		"payer", telemetry.LogValue(cmp.Or(failed.Payer, meta.Payer)),
+		"reason", telemetry.LogValue(failed.Reason),
 		// The error, not just Message: it carries the mechanism's detail, which
 		// is for the log only.
-		"error", failed,
-		"transaction", failed.Transaction,
+		"error", telemetry.LogError(failed),
+		"transaction", telemetry.LogValue(failed.Transaction),
 	)
 }

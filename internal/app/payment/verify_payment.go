@@ -1,6 +1,7 @@
 package payment
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
@@ -19,7 +20,8 @@ func (s *Service) VerifyPayment(ctx context.Context, req payment.Request) (payme
 	meta := payment.ParseMetadata(req)
 
 	if s.rateLimited("verify", meta) {
-		s.logger.WarnContext(ctx, "verify rate limited", "payer", meta.Payer, "network", meta.Network)
+		s.logger.WarnContext(ctx, "verify rate limited",
+			"payer", telemetry.LogValue(meta.Payer), "network", telemetry.LogValue(meta.Network))
 		return payment.VerifyResult{}, payment.NewVerificationError(
 			payment.ReasonRateLimited, "too many requests for this payer", meta.Payer)
 	}
@@ -33,7 +35,9 @@ func (s *Service) VerifyPayment(ctx context.Context, req payment.Request) (payme
 	}
 
 	s.logger.DebugContext(ctx, "verify started",
-		"network", meta.Network, "scheme", meta.Scheme, "payer", meta.Payer)
+		"network", telemetry.LogValue(meta.Network),
+		"scheme", telemetry.LogValue(meta.Scheme),
+		"payer", telemetry.LogValue(meta.Payer))
 
 	start := time.Now()
 	result, err := s.processor.Verify(ctx, req)
@@ -45,13 +49,15 @@ func (s *Service) VerifyPayment(ctx context.Context, req payment.Request) (payme
 	}
 
 	s.metrics.Inc(metricVerifications, telemetry.Labels{
-		"network": meta.Network,
-		"scheme":  meta.Scheme,
+		"network": s.labels.network.label(meta.Network),
+		"scheme":  s.labels.scheme.label(meta.Scheme),
 		"valid":   "true",
 	})
 	s.recordPayer(meta)
 	s.logger.InfoContext(ctx, "payment verified",
-		"network", meta.Network, "scheme", meta.Scheme, "payer", result.Payer)
+		"network", telemetry.LogValue(meta.Network),
+		"scheme", telemetry.LogValue(meta.Scheme),
+		"payer", telemetry.LogValue(result.Payer))
 
 	return result, nil
 }
@@ -63,33 +69,29 @@ func (s *Service) recordVerifyFailure(ctx context.Context, meta payment.Metadata
 		// it as "invalid" would make a broken dependency look like a wave of
 		// bad payments.
 		s.logger.ErrorContext(ctx, "verification could not be completed",
-			"network", meta.Network, "scheme", meta.Scheme, "payer", meta.Payer, "error", err)
+			"network", telemetry.LogValue(meta.Network),
+			"scheme", telemetry.LogValue(meta.Scheme),
+			"payer", telemetry.LogValue(meta.Payer),
+			"error", telemetry.LogError(err))
 		return
 	}
 
 	s.metrics.Inc(metricVerifications, telemetry.Labels{
-		"network": meta.Network,
-		"scheme":  meta.Scheme,
+		"network": s.labels.network.label(meta.Network),
+		"scheme":  s.labels.scheme.label(meta.Scheme),
 		"valid":   "false",
 	})
 	s.metrics.Inc(metricVerifyFailures, telemetry.Labels{
-		"network": meta.Network,
+		"network": s.labels.network.label(meta.Network),
 		"reason":  reasonLabel(invalid.Reason),
 	})
 	s.logger.WarnContext(ctx, "payment rejected",
-		"network", meta.Network,
-		"scheme", meta.Scheme,
-		"payer", cmpOr(invalid.Payer, meta.Payer),
-		"reason", invalid.Reason,
+		"network", telemetry.LogValue(meta.Network),
+		"scheme", telemetry.LogValue(meta.Scheme),
+		"payer", telemetry.LogValue(cmp.Or(invalid.Payer, meta.Payer)),
+		"reason", telemetry.LogValue(invalid.Reason),
 		// The error, not just Message: it carries the mechanism's detail, which
 		// is for the log only.
-		"error", invalid,
+		"error", telemetry.LogError(invalid),
 	)
-}
-
-func cmpOr(preferred, fallback string) string {
-	if preferred != "" {
-		return preferred
-	}
-	return fallback
 }

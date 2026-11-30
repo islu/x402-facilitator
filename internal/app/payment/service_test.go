@@ -25,6 +25,12 @@ const (
 	testAsset   = "0x036cbd53842c5426634e7929541ec2318f3dcf7e"
 )
 
+// testSupported is the processor's registration in these tests: the kind
+// evmRequest pays with.
+var testSupported = payment.Supported{Kinds: []payment.Kind{
+	{Version: 2, Scheme: testScheme, Network: testNetwork},
+}}
+
 type serviceDeps struct {
 	processor *mocks.MockProcessor
 	limiter   ratelimit.Limiter
@@ -51,6 +57,7 @@ func newService(deps serviceDeps) *Service {
 		policy:      deps.policy,
 		logger:      deps.logger,
 		settlements: newSettlementLog(),
+		labels:      newKindLabels(testSupported),
 	}
 }
 

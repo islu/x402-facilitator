@@ -264,7 +264,9 @@ before the first confirms, and the RPC reports success both times. The shared
 `facilitator_rate_limited_total`, `facilitator_settle_rejected_total`,
 `facilitator_wallet_balance`, and duration
 histograms for verify and settle. Alert on settlement failure rate and confirmation
-latency, not just error counts.
+latency, not just error counts. The `network` and `scheme` labels carry only
+registered kinds; a request naming anything else is counted under `other`, so
+callers cannot add series.
 
 ## Layout
 
