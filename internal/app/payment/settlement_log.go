@@ -107,6 +107,13 @@ func (l *settlementLog) begin(key string) (*settlementEntry, bool) {
 // Only outcomes that must not be repeated are kept: a success, or a failure
 // after a transaction was broadcast. Anything else — a policy refusal, an RPC
 // outage before broadcast — is forgotten, so a retry gets a fresh attempt.
+//
+// A pending settlement (broadcast, not confirmed in time) is forgotten too,
+// though it carries a hash: replaying it would tell a payer charged by a late
+// confirmation that the payment never settled. Its retry goes to the
+// mechanism, which finds the broadcast hash in its pending-settlement store
+// and waits on that transaction again instead of sending another, so the retry
+// sees the original hash, settled or still pending.
 func (l *settlementLog) finish(key string, entry *settlementEntry, result payment.SettleResult, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -115,8 +122,9 @@ func (l *settlementLog) finish(key string, entry *settlementEntry, result paymen
 	close(entry.done)
 
 	var failed *payment.SettlementError
-	broadcast := errors.As(err, &failed) && failed.Transaction != ""
-	if err != nil && !broadcast {
+	final := errors.As(err, &failed) && failed.Transaction != "" &&
+		failed.Reason != payment.ReasonSettlementPending
+	if err != nil && !final {
 		delete(l.entries, key)
 	}
 }

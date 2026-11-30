@@ -14,7 +14,9 @@ import (
 //
 // A payment is settled at most once at a time: a retry that arrives while the
 // first attempt is in flight waits for it, and a retry after a transaction was
-// broadcast gets the recorded outcome instead of a second transaction.
+// broadcast gets the recorded outcome instead of a second transaction — or,
+// when that outcome was still pending, the mechanism's reconciliation against
+// the same transaction (see settlementLog.finish).
 func (s *Service) SettlePayment(ctx context.Context, req payment.Request) (payment.SettleResult, error) {
 	key := settlementKey(req)
 	entry, leader := s.settlements.begin(key)

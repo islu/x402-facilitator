@@ -10,9 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -81,6 +85,16 @@ type evmSetup struct {
 
 func newEVMSetup(t *testing.T, extraEnv ...string) (*evmSetup, *facilitator) {
 	t.Helper()
+	s, env := prepareEVM(t)
+	// A later entry wins, so extraEnv can override the defaults.
+	return s, startFacilitator(t, append(env, extraEnv...)...)
+}
+
+// prepareEVM sets up the chain and returns the facilitator environment for it,
+// for tests that change how the facilitator reaches the chain before starting
+// it.
+func prepareEVM(t *testing.T) (*evmSetup, []string) {
+	t.Helper()
 	c := startChain(t)
 	token := c.deployToken()
 	key, facilitatorAddr := c.newAccount()
@@ -98,12 +112,11 @@ func newEVMSetup(t *testing.T, extraEnv ...string) (*evmSetup, *facilitator) {
 			return evmPay(t, buyerKey, evmRequirements(token, payTo, amount))
 		},
 	}
-	env := append([]string{
+	return s, []string{
 		"EVM_RPC_URLS=" + evmNetwork + "=" + c.url,
 		"EVM_PRIVATE_KEY=" + hex.EncodeToString(crypto.FromECDSA(key)),
 		"ALLOWED_ASSETS=" + evmNetwork + "/" + token.Hex() + "=1000:10000000",
-	}, extraEnv...)
-	return s, startFacilitator(t, env...)
+	}
 }
 
 func TestEVMSettle(t *testing.T) {
@@ -221,6 +234,168 @@ func TestEVMStuckSettlementLandsAnyway(t *testing.T) {
 
 	// A retry replays the success.
 	assert.Equal(t, settled, f.settle(body))
+}
+
+// MAX_GAS_PRICE_GWEI caps what a transaction pays (base fee + tip), not the
+// headroom its fee cap leaves for a rising base fee. A market priced under the
+// cap settles, with the fee cap trimmed to it.
+func TestEVMFeeCapBelowHeadroom(t *testing.T) {
+	const maxGwei = 30
+	s, f := newEVMSetup(t, fmt.Sprintf("MAX_GAS_PRICE_GWEI=%d", maxGwei))
+
+	// A base fee of 20 gwei: base + tip fits under 30, but tip + 2×base does not.
+	s.chain.do(nil, "anvil_setNextBlockBaseFeePerGas", hexutil.EncodeBig(big.NewInt(20e9)))
+	s.chain.mine()
+
+	settled := f.settle(s.pay("10000"))
+	require.True(t, settled.Success, settled.ErrorReason)
+
+	tx, _, err := s.chain.eth.TransactionByHash(context.Background(), common.HexToHash(settled.Transaction))
+	require.NoError(t, err)
+	assert.LessOrEqual(t, tx.GasFeeCap().Cmp(big.NewInt(maxGwei*1e9)), 0, "fee cap %s above the maximum", tx.GasFeeCap())
+	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator))
+	assert.Equal(t, int64(10000), s.chain.balance(s.token, s.payTo))
+}
+
+// A settlement the node drops, cancellation and all, leaves its nonce unused.
+// The wallet must resync instead of numbering every later transaction past the
+// gap, where none of them could ever be mined.
+func TestEVMDroppedSettlementDoesNotBlockTheWallet(t *testing.T) {
+	s, f := newEVMSetup(t, "RECEIPT_TIMEOUT=2s")
+	body := s.pay("10000")
+
+	s.chain.setAutomine(false)
+	answer := f.settleAsync(body)
+	payment := s.chain.pooled(s.facilitator, s.token)
+	s.chain.drop(s.chain.pooled(s.facilitator, s.facilitator)) // the cancellation, which replaced it
+
+	settled := answer()
+	require.False(t, settled.Success)
+	assert.Equal(t, x402sdk.ErrSettlementPending, settled.ErrorReason)
+	assert.True(t, strings.EqualFold(payment.Hex(), settled.Transaction))
+	assert.Equal(t, uint64(0), s.chain.nonce(s.facilitator), "nothing landed")
+	assert.Equal(t, int64(1_000_000), s.chain.balance(s.token, s.buyer))
+
+	s.chain.setAutomine(true)
+	next := f.settle(s.pay("20000"))
+	require.True(t, next.Success, next.ErrorReason)
+	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator), "the next payment took the free nonce")
+	assert.Equal(t, int64(20000), s.chain.balance(s.token, s.payTo))
+}
+
+// A pending settlement is not a verdict: the transaction can land after the
+// caller was answered. A retry must then hear that the payment settled, with
+// the original hash, and must not broadcast again.
+func TestEVMPendingSettlementLandsBeforeTheRetry(t *testing.T) {
+	s, f := newEVMSetup(t, "RECEIPT_TIMEOUT=2s")
+	body := s.pay("10000")
+
+	s.chain.setAutomine(false)
+	answer := f.settleAsync(body)
+	payment := s.chain.pooled(s.facilitator, s.token)
+	raw := s.chain.rawTx(payment) // gone from the pool once replaced
+	s.chain.drop(s.chain.pooled(s.facilitator, s.facilitator))
+
+	pending := answer()
+	require.False(t, pending.Success)
+	require.Equal(t, x402sdk.ErrSettlementPending, pending.ErrorReason)
+	require.True(t, strings.EqualFold(payment.Hex(), pending.Transaction))
+
+	// The payment lands after the answer went out: the payer is charged.
+	s.chain.sendRaw(raw)
+	s.chain.mine()
+	assert.Equal(t, int64(990000), s.chain.balance(s.token, s.buyer))
+
+	settled := f.settle(body)
+	require.True(t, settled.Success, settled.ErrorReason)
+	assert.True(t, strings.EqualFold(payment.Hex(), settled.Transaction), "the retry reports the original transaction")
+	s.chain.mine()
+	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator), "the retry broadcast nothing")
+	assert.Equal(t, int64(10000), s.chain.balance(s.token, s.payTo))
+	assert.Equal(t, true, s.chain.tokenCall(s.token, "authorizationState", s.buyer, authorizationNonce(t, body)))
+}
+
+// A send can fail after the node accepted it — a timeout on the reply, a
+// dropped connection. Reported as a failure without a hash, it would make a
+// retry broadcast a second transaction (gas twice) and tell a charged payer
+// the payment failed.
+func TestEVMBroadcastErrorAfterAcceptance(t *testing.T) {
+	s, env := prepareEVM(t)
+	node := newLossyRPC(t, s.chain.url)
+	f := startFacilitator(t, append(env, "EVM_RPC_URLS="+evmNetwork+"="+node.URL)...)
+	body := s.pay("10000")
+
+	settled := f.settle(body)
+	require.Equal(t, 1, node.lost(), "the send's reply was lost")
+	require.True(t, settled.Success, settled.ErrorReason)
+	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator), "gas paid once")
+	assert.Equal(t, int64(10000), s.chain.balance(s.token, s.payTo))
+	assert.Equal(t, int64(990000), s.chain.balance(s.token, s.buyer))
+
+	// A retry replays the success instead of broadcasting again.
+	assert.Equal(t, settled, f.settle(body))
+	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator))
+}
+
+// lossyRPC forwards JSON-RPC to a node, but answers the first
+// eth_sendRawTransaction with an error after the node has accepted it, the way
+// a reply lost to a timeout looks to the caller.
+type lossyRPC struct {
+	*httptest.Server
+	mu    sync.Mutex
+	sends int
+	lostN int
+}
+
+func newLossyRPC(t *testing.T, upstream string) *lossyRPC {
+	t.Helper()
+	p := &lossyRPC{}
+	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp, err := http.Post(upstream, "application/json", bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		reply, _ := io.ReadAll(resp.Body)
+
+		var call struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(body, &call) == nil && call.Method == "eth_sendRawTransaction" && p.drop() {
+			reply = []byte(`{"jsonrpc":"2.0","id":` + string(call.ID) +
+				`,"error":{"code":-32000,"message":"upstream request timeout"}}`)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(reply)
+	}))
+	t.Cleanup(p.Close)
+	return p
+}
+
+// drop reports whether to lose this reply: only the first send's.
+func (p *lossyRPC) drop() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sends++
+	if p.sends > 1 {
+		return false
+	}
+	p.lostN++
+	return true
+}
+
+// lost is how many replies were lost.
+func (p *lossyRPC) lost() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lostN
 }
 
 // ── Chain ────────────────────────────────────────────────────────────────────

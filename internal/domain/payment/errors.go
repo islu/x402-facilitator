@@ -10,6 +10,12 @@ const (
 	ReasonAssetNotAllowed = "asset_not_allowed"
 )
 
+// ReasonSettlementPending is the protocol's reason for a settlement whose
+// transaction was broadcast but not confirmed in time. It is not a verdict:
+// the transaction may still land, and the mechanism reconciles a retry of the
+// same payment against it instead of broadcasting again.
+const ReasonSettlementPending = "settlement_pending"
+
 // VerificationError means the payment is not valid. It is an error rather than
 // a result flag because there is nothing to act on besides the reason — and it
 // keeps "the payment is bad" from being mistaken for "verification did not

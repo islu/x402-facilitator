@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -348,6 +349,26 @@ func Test_dynamicFees(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantTip, tip.Int64())
 			assert.Equal(t, tt.wantCap, feeCap.Int64())
+		})
+	}
+}
+
+func Test_isAlreadyKnown(t *testing.T) {
+	tests := []struct {
+		err  string
+		want bool
+	}{
+		{err: "already known", want: true},
+		{err: "ALREADY_EXISTS: already known", want: true},
+		{err: "known transaction: 0xabc", want: true},
+		{err: "transaction already imported", want: true},
+		{err: "nonce too low", want: false},
+		{err: "insufficient funds for gas * price + value", want: false},
+		{err: "context deadline exceeded", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.err, func(t *testing.T) {
+			assert.Equal(t, tt.want, isAlreadyKnown(errors.New(tt.err)))
 		})
 	}
 }

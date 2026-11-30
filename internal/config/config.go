@@ -173,7 +173,8 @@ func Load() (*Config, error) { //nolint:gocognit // a flat list of settings, eac
 	if cfg.SettleTimeout, err = envDuration("SETTLE_TIMEOUT", 90*time.Second); err != nil {
 		fail("%v", err)
 	}
-	if cfg.ShutdownTimeout, err = envDuration("SHUTDOWN_TIMEOUT", 30*time.Second); err != nil {
+	// Read after SETTLE_TIMEOUT: its default is derived from it.
+	if cfg.ShutdownTimeout, err = envDuration("SHUTDOWN_TIMEOUT", cfg.SettleDrain()); err != nil {
 		fail("%v", err)
 	}
 	if cfg.ReceiptTimeout, err = envDuration("RECEIPT_TIMEOUT", 60*time.Second); err != nil {
@@ -294,6 +295,19 @@ func Load() (*Config, error) { //nolint:gocognit // a flat list of settings, eac
 		return nil, fmt.Errorf("invalid configuration:\n  - %s", strings.Join(errs, "\n  - "))
 	}
 	return cfg, nil
+}
+
+// SettleOutcomeBudget is how long an EVM settlement may run past SETTLE_TIMEOUT
+// to cancel a transaction whose receipt never came and learn which of the two
+// landed (outcomeBudget in internal/infra/chain/evm/signer.go).
+const SettleOutcomeBudget = 30 * time.Second
+
+// SettleDrain is the longest a settlement can still be running after it
+// started: the settle budget plus the stuck-transaction outcome. A shutdown
+// shorter than this can cut off a settlement that has already broadcast, so
+// the resource server never learns whether the payer was charged.
+func (c *Config) SettleDrain() time.Duration {
+	return c.SettleTimeout + SettleOutcomeBudget
 }
 
 // Networks lists every registered network, for logging and readiness output.

@@ -70,6 +70,13 @@ func NewService(
 // A payer the payload does not identify (Solana carries an opaque transaction)
 // is not limited: bucketing every anonymous request together would let one
 // caller exhaust the quota for all of them.
+//
+// ponytail: check (Exceeded) and record (recordPayer) are not atomic, so
+// requests for one payer that arrive together all pass the check before any is
+// counted — a burst can exceed the quota by its own size. What it costs is RPC
+// calls, never a double charge or gas, and a burst from one address is bounded
+// by the per-IP limit first. Make Limiter reserve a slot and release it on
+// failure if the payer quota ever becomes billing-grade.
 func (s *Service) rateLimited(operation string, meta payment.Metadata) bool {
 	if meta.Payer == "" || !s.limiter.Exceeded(meta.Payer) {
 		return false

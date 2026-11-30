@@ -52,6 +52,10 @@ func NewProcessor(
 	logger *slog.Logger,
 ) *Processor {
 	facilitator := x402sdk.Newx402Facilitator()
+	// One store for every scheme that takes one: a retry of a pending
+	// settlement waits on the transaction already broadcast instead of sending
+	// another. The v1 schemes keep no pending state in this SDK version.
+	pending := newPendingStore()
 
 	for _, network := range cfg.EVMNetworks {
 		signer, ok := evmSigners[network.Network]
@@ -60,13 +64,17 @@ func NewProcessor(
 		}
 
 		networks := []x402sdk.Network{x402sdk.Network(network.Network)}
-		facilitator.Register(networks, exactevm.NewExactEvmScheme(signer, &exactevm.ExactEvmSchemeConfig{
+		exact := exactevm.NewExactEvmScheme(signer, &exactevm.ExactEvmSchemeConfig{
 			EIP6492AllowedFactories: cfg.EIP6492AllowedFactories,
 			SimulateInSettle:        cfg.SimulateInSettle,
-		}))
-		facilitator.Register(networks, uptoevm.NewUptoEvmScheme(signer, &uptoevm.UptoEvmSchemeConfig{
+		})
+		exact.SetPendingSettlementStore(pending)
+		facilitator.Register(networks, exact)
+		upto := uptoevm.NewUptoEvmScheme(signer, &uptoevm.UptoEvmSchemeConfig{
 			SimulateInSettle: cfg.SimulateInSettle,
-		}))
+		})
+		upto.SetPendingSettlementStore(pending)
+		facilitator.Register(networks, upto)
 
 		if network.V1Alias != "" {
 			facilitator.RegisterV1([]x402sdk.Network{x402sdk.Network(network.V1Alias)},
@@ -94,8 +102,9 @@ func NewProcessor(
 		// a second /settle for a transaction still awaiting confirmation, which
 		// is what stops a client from spending one Solana payment twice.
 		cache := svmmech.NewSettlementCache()
-		facilitator.Register([]x402sdk.Network{x402sdk.Network(network.Network)},
-			exactsvm.NewExactSvmScheme(signer, &exactsvm.Config{SettlementCache: cache}))
+		exact := exactsvm.NewExactSvmScheme(signer, &exactsvm.Config{SettlementCache: cache})
+		exact.SetPendingSettlementStore(pending)
+		facilitator.Register([]x402sdk.Network{x402sdk.Network(network.Network)}, exact)
 		if network.V1Alias != "" {
 			facilitator.RegisterV1([]x402sdk.Network{x402sdk.Network(network.V1Alias)},
 				exactsvmv1.NewExactSvmSchemeV1(signer, cache))

@@ -64,12 +64,12 @@ func run() error {
 		// Settlement waits on block inclusion, so the write deadline must clear
 		// the settle timeout or gin would cut a settlement off mid-flight. It
 		// starts once the headers are read, so it also covers reading the body
-		// (bounded by ReadTimeout), which the settle timeout does not. The
-		// extra 30s covers an EVM settlement whose receipt wait timed out
-		// (outcomeBudget in internal/infra/chain/evm/signer.go).
+		// (bounded by ReadTimeout), which the settle timeout does not.
+		// SettleDrain adds the time an EVM settlement whose receipt wait timed
+		// out takes to learn its outcome.
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       readTimeout,
-		WriteTimeout:      readTimeout + cfg.SettleTimeout + 30*time.Second,
+		WriteTimeout:      readTimeout + cfg.SettleDrain(),
 		IdleTimeout:       120 * time.Second,
 	}
 
@@ -95,6 +95,13 @@ func run() error {
 		"rate_limit_per_ip_per_minute", cfg.RateLimitPerIPPerMinute,
 		"allowed_assets", len(cfg.AllowedAssets),
 	)
+	if cfg.ShutdownTimeout < cfg.SettleDrain() {
+		// Not fatal: an orchestrator with a shorter grace period kills the
+		// process first anyway, so refusing to boot would not buy the time.
+		app.Logger.Warn("SHUTDOWN_TIMEOUT is shorter than a settlement can run: a shutdown can cut off a broadcast settlement before its outcome is reported",
+			"shutdown_timeout", cfg.ShutdownTimeout.String(),
+			"settle_drain", cfg.SettleDrain().String())
+	}
 	if len(cfg.AllowedAssets) == 0 {
 		app.Logger.Warn("ALLOWED_ASSETS is empty: any token is settled, and the settlement wallet pays gas for it")
 	}

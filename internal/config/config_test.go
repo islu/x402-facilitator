@@ -2,6 +2,7 @@ package config
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -93,6 +94,31 @@ func Test_Load(t *testing.T) {
 			},
 			assert: func(t *testing.T, cfg *Config) {
 				assert.Empty(t, cfg.EVMNetworks[0].V1Alias)
+			},
+		},
+		{
+			// A shorter drain cuts off a settlement that already broadcast.
+			name: "the shutdown drain defaults to the longest a settlement runs",
+			env: map[string]string{
+				"EVM_RPC_URLS":    "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY": "0xabc",
+				"SETTLE_TIMEOUT":  "60s",
+				"RECEIPT_TIMEOUT": "40s",
+			},
+			assert: func(t *testing.T, cfg *Config) {
+				assert.Equal(t, 90*time.Second, cfg.ShutdownTimeout)
+				assert.Equal(t, cfg.SettleDrain(), cfg.ShutdownTimeout)
+			},
+		},
+		{
+			name: "an explicit shutdown drain is kept",
+			env: map[string]string{
+				"EVM_RPC_URLS":     "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY":  "0xabc",
+				"SHUTDOWN_TIMEOUT": "45s",
+			},
+			assert: func(t *testing.T, cfg *Config) {
+				assert.Equal(t, 45*time.Second, cfg.ShutdownTimeout)
 			},
 		},
 		{

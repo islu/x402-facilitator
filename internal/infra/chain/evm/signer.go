@@ -332,7 +332,7 @@ func (s *Signer) SendTransaction(ctx context.Context, to string, data []byte) (s
 		return "", fmt.Errorf("sign transaction: %w", err)
 	}
 
-	if err := s.client.SendTransaction(ctx, signed); err != nil {
+	if err := s.broadcast(ctx, signed); err != nil {
 		// The reserved nonce was never consumed on-chain (or was consumed by
 		// someone else); resync from the node on the next send.
 		s.invalidateNonce()
@@ -344,6 +344,69 @@ func (s *Signer) SendTransaction(ctx context.Context, to string, data []byte) (s
 	s.pendingMu.Unlock()
 
 	return signed.Hash().Hex(), nil
+}
+
+// broadcastChecks bounds how often broadcast asks the node about a send that
+// came back with an error.
+const broadcastChecks = 3
+
+// broadcast sends signed and reports an error only when the node does not hold
+// it.
+//
+// An error from eth_sendRawTransaction is not proof the transaction was
+// refused: a timeout or a dropped connection can follow the node accepting it.
+// Reporting such a send as failed returns no hash, so the settlement looks
+// never broadcast and a retry sends a second transaction for the same
+// authorization — it reverts, the wallet pays gas twice, and the retry tells a
+// charged payer the payment failed. So a failed send is checked: the same
+// signed bytes are offered again (same hash and nonce, so the node can at most
+// already know them) and looked up by hash. Either one succeeding means the
+// transaction is out, and the caller gets its hash.
+//
+// Retry: a retry of a payment whose send was confirmed this way replays the
+// recorded outcome, or reconciles against this hash; it never broadcasts
+// again. Hash on failure: none, because the node does not hold the
+// transaction, so a retry starts over.
+func (s *Signer) broadcast(ctx context.Context, signed *gethtypes.Transaction) error {
+	sendErr := s.client.SendTransaction(ctx, signed)
+	if sendErr == nil {
+		return nil
+	}
+	for check := range broadcastChecks {
+		if check > 0 {
+			select {
+			case <-ctx.Done():
+				return sendErr
+			case <-time.After(s.cfg.ReceiptPollInterval):
+			}
+		}
+		if s.nodeHolds(ctx, signed) {
+			slog.WarnContext(ctx, "broadcast reported an error but the node holds the transaction",
+				"network", s.network, "tx", signed.Hash().Hex(), "error", sendErr)
+			return nil
+		}
+	}
+	return sendErr
+}
+
+// nodeHolds reports whether the node has signed, pooled or mined: found by
+// hash, or accepted (or recognized) when offered again.
+func (s *Signer) nodeHolds(ctx context.Context, signed *gethtypes.Transaction) bool {
+	if _, _, err := s.client.TransactionByHash(ctx, signed.Hash()); err == nil {
+		return true
+	}
+	err := s.client.SendTransaction(ctx, signed)
+	return err == nil || isAlreadyKnown(err)
+}
+
+// isAlreadyKnown reports a node refusing a transaction because it already
+// holds it. Nodes phrase it differently (geth: "already known", others:
+// "known transaction", "already imported").
+func isAlreadyKnown(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "already known") ||
+		strings.Contains(msg, "known transaction") ||
+		strings.Contains(msg, "already imported")
 }
 
 // WaitForTransactionReceipt polls until the transaction is mined, the deadline
@@ -407,8 +470,8 @@ func mechReceipt(r *gethtypes.Receipt) *evmmech.TransactionReceipt {
 
 // outcomeBudget bounds giveUp's cancellation and its wait for an outcome. The
 // receipt wait before it ends by the settle deadline, and the HTTP server's
-// WriteTimeout leaves 30s past SETTLE_TIMEOUT and the body read, so the answer
-// still goes out.
+// WriteTimeout and the shutdown drain leave config.SettleOutcomeBudget past
+// SETTLE_TIMEOUT, so the answer still goes out. Keep the two equal.
 const outcomeBudget = 30 * time.Second
 
 // giveUp ends a receipt wait that ran out of time, with an answer that is true

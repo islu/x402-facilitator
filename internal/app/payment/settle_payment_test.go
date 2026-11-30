@@ -198,6 +198,16 @@ func Test_SettlePayment_Idempotent(t *testing.T) {
 			wantCalls: 1,
 		},
 		{
+			// The transaction may still land; replaying the pending answer would
+			// tell a payer charged by that late confirmation the payment failed.
+			// The mechanism reconciles the retry against the broadcast hash
+			// rather than broadcasting again.
+			name: "a retry after a pending settlement reaches the mechanism to reconcile",
+			firstErr: payment.NewSettlementError(
+				payment.ReasonSettlementPending, "", testPayer, testNetwork, "0xdead"),
+			wantCalls: 2,
+		},
+		{
 			// Nothing reached the chain, so there is nothing to protect.
 			name:      "a retry after an outage tries again",
 			firstErr:  errRPCDown,
