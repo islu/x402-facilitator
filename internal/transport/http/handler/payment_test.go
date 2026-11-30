@@ -64,7 +64,7 @@ func newTestServer(ctrl *gomock.Controller, clients ratelimit.Limiter) testServe
 	processor.EXPECT().Supported(gomock.Any()).Return(payment.Supported{
 		Kinds: []payment.Kind{{Version: 2, Scheme: "exact", Network: testNetwork}},
 	})
-	service := apppayment.NewService(processor, disabledLimiter{}, registry, payment.Policy{}, logger)
+	service := apppayment.NewService(processor, infraratelimit.New(0, time.Minute), registry, payment.Policy{}, logger)
 	h := NewHandler(service, registry, Timeouts{Verify: time.Second, Settle: time.Second})
 
 	gin.SetMode(gin.TestMode)
@@ -80,14 +80,10 @@ func newTestServer(ctrl *gomock.Controller, clients ratelimit.Limiter) testServe
 }
 
 func newTestRouter(ctrl *gomock.Controller) (http.Handler, *mocks.MockProcessor) {
-	server := newTestServer(ctrl, disabledLimiter{})
+	// A limit of 0 allows everything.
+	server := newTestServer(ctrl, infraratelimit.New(0, time.Minute))
 	return server.public, server.processor
 }
-
-type disabledLimiter struct{}
-
-func (disabledLimiter) Allow(string) bool    { return true }
-func (disabledLimiter) Exceeded(string) bool { return false }
 
 func post(t *testing.T, handler http.Handler, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -306,10 +302,10 @@ func Test_Verify_ForwardsDocumentsVerbatim(t *testing.T) {
 
 	post(t, router, "/verify", validBody)
 
-	var forwarded map[string]any
-	require.NoError(t, json.Unmarshal(seen.Payload, &forwarded))
-	assert.InDelta(t, 2, forwarded["x402Version"], 0)
-	assert.Contains(t, forwarded, "payload")
+	// Byte for byte: a re-encode would reorder keys and drop the spacing.
+	require.NotEmpty(t, seen.Payload)
+	assert.Contains(t, validBody, string(seen.Payload))
+	assert.Contains(t, validBody, string(seen.Requirements))
 }
 
 func Test_Supported(t *testing.T) {
@@ -405,7 +401,7 @@ func Test_SystemRoutes(t *testing.T) {
 
 func Test_Metrics(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	server := newTestServer(ctrl, disabledLimiter{})
+	server := newTestServer(ctrl, infraratelimit.New(0, time.Minute))
 	server.processor.EXPECT().
 		Verify(gomock.Any(), gomock.Any()).
 		Return(payment.VerifyResult{IsValid: true}, nil)
@@ -420,41 +416,64 @@ func Test_Metrics(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, get(t, server.public, "/metrics").Code)
 }
 
-// RPC errors embed the provider URL, and with it the API key; a caller must
-// only learn that it should retry.
-func Test_SystemErrorHidesCause(t *testing.T) {
-	for _, path := range []string{"/verify", "/settle"} {
-		t.Run(path, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			router, processor := newTestRouter(ctrl)
-			processor.EXPECT().Verify(gomock.Any(), gomock.Any()).Return(payment.VerifyResult{}, errRPCDown).AnyTimes()
-			processor.EXPECT().Settle(gomock.Any(), gomock.Any()).Return(payment.SettleResult{}, errRPCDown).AnyTimes()
-
-			rec := post(t, router, path, validBody)
-
-			require.Equal(t, http.StatusInternalServerError, rec.Code)
-			assert.NotContains(t, rec.Body.String(), "SECRET-API-KEY")
-		})
-	}
-}
-
-// A verdict is answered with 200 and its reason, but the mechanism's detail —
-// which can quote an RPC error — stays in the log.
-func Test_VerdictHidesDetail(t *testing.T) {
+// Neither a 500 nor a verdict may carry the cause: an RPC error quotes the
+// provider URL and its API key. The cause stays in the log.
+func Test_ResponsesHideCause(t *testing.T) {
 	detail := errRPCDown.Error()
-	for _, path := range []string{"/verify", "/settle"} {
-		t.Run(path, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			router, processor := newTestRouter(ctrl)
-			processor.EXPECT().Verify(gomock.Any(), gomock.Any()).Return(payment.VerifyResult{},
-				payment.NewVerificationError("invalid_exact_evm_failed_to_verify_signature", "", testPayer).WithDetail(detail)).AnyTimes()
-			processor.EXPECT().Settle(gomock.Any(), gomock.Any()).Return(payment.SettleResult{},
-				payment.NewSettlementError("settlement_pending", "", testPayer, testNetwork, "0xdead").WithDetail(detail)).AnyTimes()
+	tests := []struct {
+		name       string
+		path       string
+		setup      func(*mocks.MockProcessor)
+		wantStatus int
+		wantReason string
+	}{
+		{
+			name: "a verify system error",
+			path: "/verify",
+			setup: func(p *mocks.MockProcessor) {
+				p.EXPECT().Verify(gomock.Any(), gomock.Any()).Return(payment.VerifyResult{}, errRPCDown)
+			},
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name: "a settle system error",
+			path: "/settle",
+			setup: func(p *mocks.MockProcessor) {
+				p.EXPECT().Settle(gomock.Any(), gomock.Any()).Return(payment.SettleResult{}, errRPCDown)
+			},
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name: "a verify verdict with mechanism detail",
+			path: "/verify",
+			setup: func(p *mocks.MockProcessor) {
+				p.EXPECT().Verify(gomock.Any(), gomock.Any()).Return(payment.VerifyResult{},
+					payment.NewVerificationError("invalid_exact_evm_failed_to_verify_signature", "", testPayer).WithDetail(detail))
+			},
+			wantStatus: http.StatusOK,
+			wantReason: "invalid_exact_evm_failed_to_verify_signature",
+		},
+		{
+			name: "a settle verdict with mechanism detail",
+			path: "/settle",
+			setup: func(p *mocks.MockProcessor) {
+				p.EXPECT().Settle(gomock.Any(), gomock.Any()).Return(payment.SettleResult{},
+					payment.NewSettlementError("settlement_pending", "", testPayer, testNetwork, "0xdead").WithDetail(detail))
+			},
+			wantStatus: http.StatusOK,
+			wantReason: "settlement_pending",
+		},
+	}
 
-			rec := post(t, router, path, validBody)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			router, processor := newTestRouter(gomock.NewController(t))
+			tt.setup(processor)
 
-			require.Equal(t, http.StatusOK, rec.Code)
-			assert.Regexp(t, "invalid_exact_evm_failed_to_verify_signature|settlement_pending", rec.Body.String())
+			rec := post(t, router, tt.path, validBody)
+
+			require.Equal(t, tt.wantStatus, rec.Code)
+			assert.Contains(t, rec.Body.String(), tt.wantReason)
 			assert.NotContains(t, rec.Body.String(), "SECRET-API-KEY")
 		})
 	}

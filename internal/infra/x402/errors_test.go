@@ -78,6 +78,9 @@ func Test_translateSettleError(t *testing.T) {
 		wantNetwork     string
 		wantTransaction string
 		wantDetail      string
+		// canReconcile is whether the settling scheme keeps pending state.
+		canReconcile     bool
+		wantReconcilable bool
 	}{
 		{
 			// The transaction hash has to survive: it is the only handle on a
@@ -90,6 +93,30 @@ func Test_translateSettleError(t *testing.T) {
 			wantNetwork:     "eip155:84532",
 			wantTransaction: "0xdead",
 			wantDetail:      "reverted",
+		},
+		{
+			// The scheme waits on the broadcast hash when the payment is retried.
+			name: "a pending settlement from a scheme with a pending store is reconcilable",
+			err: x402sdk.NewSettleError(
+				x402sdk.ErrSettlementPending, "0xabc", "eip155:84532", "0xdead", "receipt timeout"),
+			canReconcile:     true,
+			wantVerdict:      true,
+			wantReason:       x402sdk.ErrSettlementPending,
+			wantNetwork:      "eip155:84532",
+			wantTransaction:  "0xdead",
+			wantDetail:       "receipt timeout",
+			wantReconcilable: true,
+		},
+		{
+			// A v1 scheme keeps no pending state: its retry would broadcast again.
+			name: "a pending settlement from a scheme without one is not",
+			err: x402sdk.NewSettleError(
+				x402sdk.ErrSettlementPending, "0xabc", "base-sepolia", "0xdead", "receipt timeout"),
+			wantVerdict:     true,
+			wantReason:      x402sdk.ErrSettlementPending,
+			wantNetwork:     "base-sepolia",
+			wantTransaction: "0xdead",
+			wantDetail:      "receipt timeout",
 		},
 		{
 			name:        "a failure before broadcast carries no transaction",
@@ -107,7 +134,7 @@ func Test_translateSettleError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := translateSettleError(tt.err)
+			err := translateSettleError(tt.err, tt.canReconcile)
 
 			var failed *payment.SettlementError
 			if !tt.wantVerdict {
@@ -121,6 +148,13 @@ func Test_translateSettleError(t *testing.T) {
 			assert.Equal(t, tt.wantTransaction, failed.Transaction)
 			assert.Empty(t, failed.Message)
 			assert.Contains(t, failed.Error(), tt.wantDetail)
+			assert.Equal(t, tt.wantReconcilable, failed.Reconcilable)
 		})
 	}
+}
+
+func Test_reconcilable(t *testing.T) {
+	assert.True(t, reconcilable(payment.Request{Payload: []byte(`{"x402Version":2}`)}))
+	assert.False(t, reconcilable(payment.Request{Payload: []byte(`{"x402Version":1}`)}))
+	assert.False(t, reconcilable(payment.Request{Payload: []byte(`not json`)}))
 }

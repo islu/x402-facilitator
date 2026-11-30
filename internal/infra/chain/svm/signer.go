@@ -105,9 +105,6 @@ func checkGenesis(network, genesis string) error {
 	return nil
 }
 
-// Network returns the CAIP-2 network this signer settles on.
-func (s *Signer) Network() string { return s.network }
-
 // Address returns the fee payer address in base58 form.
 func (s *Signer) Address() string { return s.key.PublicKey().String() }
 
@@ -118,29 +115,24 @@ func (s *Signer) GetAddresses(context.Context, string) []solana.PublicKey {
 
 // SignTransaction adds the facilitator's fee-payer signature in place.
 func (s *Signer) SignTransaction(_ context.Context, tx *solana.Transaction, feePayer solana.PublicKey, _ string) error {
-	if !feePayer.Equals(s.key.PublicKey()) {
-		return fmt.Errorf("no signer for fee payer %s (have %s)", feePayer, s.key.PublicKey())
+	own := s.key.PublicKey()
+	if !feePayer.Equals(own) {
+		return fmt.Errorf("no signer for fee payer %s (have %s)", feePayer, own)
 	}
-
-	message, err := tx.Message.MarshalBinary()
-	if err != nil {
-		return fmt.Errorf("marshal message: %w", err)
+	// PartialSign writes only the slots of keys the getter knows, leaving the
+	// client's signatures in place; it would skip ours silently if the message
+	// did not list the fee payer as a signer.
+	if !tx.Message.IsSigner(own) {
+		return fmt.Errorf("fee payer %s is not a signer of the transaction", own)
 	}
-	signature, err := s.key.Sign(message)
-	if err != nil {
-		return fmt.Errorf("sign message: %w", err)
+	if _, err := tx.PartialSign(func(key solana.PublicKey) *solana.PrivateKey {
+		if key.Equals(own) {
+			return &s.key
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("sign transaction: %w", err)
 	}
-
-	index, err := tx.GetAccountIndex(s.key.PublicKey())
-	if err != nil {
-		return fmt.Errorf("locate signer account: %w", err)
-	}
-	if len(tx.Signatures) <= int(index) {
-		grown := make([]solana.Signature, index+1)
-		copy(grown, tx.Signatures)
-		tx.Signatures = grown
-	}
-	tx.Signatures[index] = signature
 	return nil
 }
 

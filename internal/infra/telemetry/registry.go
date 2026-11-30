@@ -7,10 +7,11 @@
 package telemetry
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"maps"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ type histogram struct {
 // shared by every series of that name.
 type series struct {
 	name   string
+	key    string // seriesKey(name, labels), the sort order in Write
 	kind   string
 	labels telemetry.Labels
 	value  float64
@@ -114,7 +116,7 @@ func (r *Registry) seriesFor(name, kind string, labels telemetry.Labels) *series
 	key := seriesKey(name, labels)
 	s, ok := r.series[key]
 	if !ok {
-		s = &series{name: name, kind: kind, labels: labels}
+		s = &series{name: name, key: key, kind: kind, labels: labels}
 		r.series[key] = s
 	}
 	return s
@@ -137,11 +139,8 @@ func (r *Registry) Write(w io.Writer) error {
 	maps.Copy(help, r.help)
 	r.mu.Unlock()
 
-	sort.Slice(snapshot, func(i, j int) bool {
-		if snapshot[i].name != snapshot[j].name {
-			return snapshot[i].name < snapshot[j].name
-		}
-		return seriesKey(snapshot[i].name, snapshot[i].labels) < seriesKey(snapshot[j].name, snapshot[j].labels)
+	slices.SortFunc(snapshot, func(a, b *series) int {
+		return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.key, b.key))
 	})
 
 	var buf strings.Builder
@@ -175,14 +174,9 @@ func seriesKey(name string, labels telemetry.Labels) string {
 	if len(labels) == 0 {
 		return name
 	}
-	keys := make([]string, 0, len(labels))
-	for k := range labels {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 	var b strings.Builder
 	b.WriteString(name)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(labels)) {
 		b.WriteString("|")
 		b.WriteString(k)
 		b.WriteString("=")
@@ -195,12 +189,7 @@ func seriesKey(name string, labels telemetry.Labels) string {
 // (used for the histogram "le" bucket bound).
 func renderLabels(labels telemetry.Labels, extra ...string) string {
 	pairs := make([]string, 0, len(labels)+1)
-	keys := make([]string, 0, len(labels))
-	for k := range labels {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(labels)) {
 		// %q escapes quotes, backslashes and control characters, which covers
 		// what the exposition format requires.
 		pairs = append(pairs, fmt.Sprintf("%s=%q", k, labels[k]))

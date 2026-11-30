@@ -4,7 +4,6 @@
 package infra
 
 import (
-	"maps"
 	"time"
 
 	"github.com/google/wire"
@@ -61,7 +60,11 @@ func ProvideClientLimiter(cfg *config.Config) domainratelimit.ClientLimiter {
 // registry the wallet use cases read balances from.
 func ProvideWalletRegistry(evmSigners evm.Signers, svmSigners svm.Signers) wallet.Registry {
 	registry := wallet.Registry{}
-	maps.Copy(registry, evmSigners.Wallets())
-	maps.Copy(registry, svmSigners.Wallets())
+	for network, signer := range evmSigners {
+		registry[network] = signer
+	}
+	for network, signer := range svmSigners {
+		registry[network] = signer
+	}
 	return registry
 }

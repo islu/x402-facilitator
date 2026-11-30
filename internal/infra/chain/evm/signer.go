@@ -22,14 +22,13 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/math"
 	gethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/params"
-	"github.com/ethereum/go-ethereum/signer/core/apitypes"
 	evmmech "github.com/x402-foundation/x402/go/v2/mechanisms/evm"
 
+	"github.com/islu/x402-facilitator/internal/config"
 	"github.com/islu/x402-facilitator/internal/domain/wallet"
 )
 
@@ -134,9 +133,6 @@ func New(ctx context.Context, network string, cfg Config) (*Signer, error) {
 	}, nil
 }
 
-// Network returns the CAIP-2 network this signer settles on.
-func (s *Signer) Network() string { return s.network }
-
 // Address returns the settlement wallet address.
 func (s *Signer) Address() string { return s.address.Hex() }
 
@@ -161,77 +157,15 @@ func (s *Signer) VerifyTypedData(
 	message map[string]any,
 	signature []byte,
 ) (bool, error) {
-	if len(signature) != 65 {
-		return false, fmt.Errorf("invalid signature length: %d", len(signature))
-	}
-
-	typedData := apitypes.TypedData{
-		Types:       apitypes.Types{},
-		PrimaryType: primaryType,
-		Domain: apitypes.TypedDataDomain{
-			Name:              domain.Name,
-			Version:           domain.Version,
-			ChainId:           (*math.HexOrDecimal256)(domain.ChainID),
-			VerifyingContract: domain.VerifyingContract,
-		},
-		Message: message,
-	}
-	for name, fields := range types {
-		converted := make([]apitypes.Type, len(fields))
-		for i, field := range fields {
-			converted[i] = apitypes.Type{Name: field.Name, Type: field.Type}
-		}
-		typedData.Types[name] = converted
-	}
-
-	// Declare only the domain fields that are actually populated.
-	// apitypes.TypedDataDomain.Map() drops empty values; naming a dropped field
-	// in the type list makes HashStruct fail (Permit2's version-less domain is
-	// the canonical case). This mirrors viem's getTypesForEIP712Domain.
-	if _, ok := typedData.Types["EIP712Domain"]; !ok {
-		fields := make([]apitypes.Type, 0, 4)
-		if typedData.Domain.Name != "" {
-			fields = append(fields, apitypes.Type{Name: "name", Type: "string"})
-		}
-		if typedData.Domain.Version != "" {
-			fields = append(fields, apitypes.Type{Name: "version", Type: "string"})
-		}
-		if typedData.Domain.ChainId != nil {
-			fields = append(fields, apitypes.Type{Name: "chainId", Type: "uint256"})
-		}
-		if typedData.Domain.VerifyingContract != "" {
-			fields = append(fields, apitypes.Type{Name: "verifyingContract", Type: "address"})
-		}
-		typedData.Types["EIP712Domain"] = fields
-	}
-
-	structHash, err := typedData.HashStruct(typedData.PrimaryType, typedData.Message)
+	// The SDK's own EIP-712 hashing (which declares only the populated domain
+	// fields, as Permit2's version-less domain needs) and EOA recovery (which
+	// accepts the wallet's 27/28 recovery id and refuses a signature that is
+	// not 65 bytes).
+	digest, err := evmmech.HashTypedData(domain, types, primaryType, message)
 	if err != nil {
-		return false, fmt.Errorf("hash message: %w", err)
+		return false, fmt.Errorf("hash typed data: %w", err)
 	}
-	domainSeparator, err := typedData.HashStruct("EIP712Domain", typedData.Domain.Map())
-	if err != nil {
-		return false, fmt.Errorf("hash domain: %w", err)
-	}
-
-	preimage := append([]byte{0x19, 0x01}, domainSeparator...)
-	preimage = append(preimage, structHash...)
-	digest := crypto.Keccak256(preimage)
-
-	// go-ethereum expects the recovery id in [0,1]; wallets send [27,28].
-	normalized := make([]byte, 65)
-	copy(normalized, signature)
-	if normalized[64] >= 27 {
-		normalized[64] -= 27
-	}
-
-	pubKey, err := crypto.SigToPub(digest, normalized)
-	if err != nil {
-		return false, fmt.Errorf("recover signer: %w", err)
-	}
-
-	recovered := crypto.PubkeyToAddress(*pubKey)
-	return bytes.Equal(recovered.Bytes(), common.HexToAddress(address).Bytes()), nil
+	return evmmech.VerifyEOASignature(digest, signature, common.HexToAddress(address))
 }
 
 // ReadContract performs an eth_call and returns the first output value.
@@ -315,18 +249,7 @@ func (s *Signer) SendTransaction(ctx context.Context, to string, data []byte) (s
 		return "", err
 	}
 
-	tx := gethtypes.NewTx(&gethtypes.DynamicFeeTx{
-		ChainID:   s.chainID,
-		Nonce:     nonce,
-		To:        &toAddress,
-		Value:     big.NewInt(0),
-		Gas:       gasLimit,
-		GasTipCap: tip,
-		GasFeeCap: feeCap,
-		Data:      data,
-	})
-
-	signed, err := gethtypes.SignTx(tx, gethtypes.LatestSignerForChainID(s.chainID), s.key)
+	signed, err := s.signTx(nonce, toAddress, gasLimit, tip, feeCap, data)
 	if err != nil {
 		s.invalidateNonce()
 		return "", fmt.Errorf("sign transaction: %w", err)
@@ -469,10 +392,10 @@ func mechReceipt(r *gethtypes.Receipt) *evmmech.TransactionReceipt {
 }
 
 // outcomeBudget bounds giveUp's cancellation and its wait for an outcome. The
-// receipt wait before it ends by the settle deadline, and the HTTP server's
-// WriteTimeout and the shutdown drain leave config.SettleOutcomeBudget past
-// SETTLE_TIMEOUT, so the answer still goes out. Keep the two equal.
-const outcomeBudget = 30 * time.Second
+// receipt wait before it ends by the settle deadline; the HTTP server's
+// WriteTimeout and the shutdown drain are sized from the same constant, so the
+// answer still goes out.
+const outcomeBudget = config.SettleOutcomeBudget
 
 // giveUp ends a receipt wait that ran out of time, with an answer that is true
 // whichever way the payment goes.
@@ -557,20 +480,12 @@ func (s *Signer) cancel(ctx context.Context, stuck *gethtypes.Transaction) (comm
 		return common.Hash{}, err
 	}
 	tip, feeCap = replacementFees(stuck, tip, feeCap)
-	if s.cfg.MaxFeePerGasWei != nil && feeCap.Cmp(s.cfg.MaxFeePerGasWei) > 0 {
-		return common.Hash{}, fmt.Errorf("%w: replacement needs %s wei", ErrGasPriceTooHigh, feeCap)
+	if err := overCap(feeCap, s.cfg.MaxFeePerGasWei); err != nil {
+		return common.Hash{}, fmt.Errorf("replacement: %w", err)
 	}
 
-	tx := gethtypes.NewTx(&gethtypes.DynamicFeeTx{
-		ChainID:   s.chainID,
-		Nonce:     stuck.Nonce(),
-		To:        &s.address,
-		Value:     big.NewInt(0),
-		Gas:       params.TxGas, // a plain transfer to self
-		GasTipCap: tip,
-		GasFeeCap: feeCap,
-	})
-	signed, err := gethtypes.SignTx(tx, gethtypes.LatestSignerForChainID(s.chainID), s.key)
+	// A plain zero-value transfer to self.
+	signed, err := s.signTx(stuck.Nonce(), s.address, params.TxGas, tip, feeCap, nil)
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("sign replacement: %w", err)
 	}
@@ -578,6 +493,28 @@ func (s *Signer) cancel(ctx context.Context, stuck *gethtypes.Transaction) (comm
 		return common.Hash{}, fmt.Errorf("broadcast replacement: %w", err)
 	}
 	return signed.Hash(), nil
+}
+
+// signTx signs a zero-value EIP-1559 transaction from the settlement wallet.
+func (s *Signer) signTx(nonce uint64, to common.Address, gas uint64, tip, feeCap *big.Int, data []byte) (*gethtypes.Transaction, error) {
+	return gethtypes.SignTx(gethtypes.NewTx(&gethtypes.DynamicFeeTx{
+		ChainID:   s.chainID,
+		Nonce:     nonce,
+		To:        &to,
+		Value:     big.NewInt(0),
+		Gas:       gas,
+		GasTipCap: tip,
+		GasFeeCap: feeCap,
+		Data:      data,
+	}), gethtypes.LatestSignerForChainID(s.chainID), s.key)
+}
+
+// overCap refuses a fee per gas above maxFee (nil is uncapped).
+func overCap(fee, maxFee *big.Int) error {
+	if maxFee != nil && fee.Cmp(maxFee) > 0 {
+		return fmt.Errorf("%w: %s wei > %s wei", ErrGasPriceTooHigh, fee, maxFee)
+	}
+	return nil
 }
 
 // replacementFees prices a same-nonce replacement. Nodes refuse one unless
@@ -627,8 +564,7 @@ func (s *Signer) GetBalance(ctx context.Context, address, tokenAddress string) (
 		return balance, nil
 	}
 
-	const erc20BalanceOfABI = `[{"constant":true,"inputs":[{"name":"account","type":"address"}],"name":"balanceOf","outputs":[{"name":"","type":"uint256"}],"type":"function"}]`
-	result, err := s.ReadContract(ctx, tokenAddress, []byte(erc20BalanceOfABI), "balanceOf", common.HexToAddress(address))
+	result, err := s.ReadContract(ctx, tokenAddress, evmmech.ERC20BalanceOfABI, "balanceOf", common.HexToAddress(address))
 	if err != nil {
 		return nil, err
 	}
@@ -679,8 +615,8 @@ func (s *Signer) feesPerGas(ctx context.Context) (tip, feeCap *big.Int, err erro
 	if priceErr != nil {
 		return nil, nil, fmt.Errorf("suggest gas price: %w", priceErr)
 	}
-	if s.cfg.MaxFeePerGasWei != nil && gasPrice.Cmp(s.cfg.MaxFeePerGasWei) > 0 {
-		return nil, nil, fmt.Errorf("%w: %s wei > %s wei", ErrGasPriceTooHigh, gasPrice, s.cfg.MaxFeePerGasWei)
+	if err := overCap(gasPrice, s.cfg.MaxFeePerGasWei); err != nil {
+		return nil, nil, err
 	}
 	return gasPrice, gasPrice, nil
 }
@@ -697,8 +633,8 @@ func (s *Signer) feesPerGas(ctx context.Context) (tip, feeCap *big.Int, err erro
 func dynamicFees(tip, baseFee, maxFee *big.Int) (*big.Int, *big.Int, error) {
 	feeCap := new(big.Int).Add(tip, new(big.Int).Mul(baseFee, big.NewInt(2)))
 	if maxFee != nil && feeCap.Cmp(maxFee) > 0 {
-		if price := new(big.Int).Add(baseFee, tip); price.Cmp(maxFee) > 0 {
-			return nil, nil, fmt.Errorf("%w: %s wei > %s wei", ErrGasPriceTooHigh, price, maxFee)
+		if err := overCap(new(big.Int).Add(baseFee, tip), maxFee); err != nil {
+			return nil, nil, err
 		}
 		feeCap = new(big.Int).Set(maxFee)
 	}

@@ -246,9 +246,11 @@ from the node so later settlements do not queue behind the gap.
 
 **Idempotency.** A `/settle` retry for the same payload joins the attempt in
 flight, or — once a transaction was broadcast — gets the recorded outcome for
-10 minutes instead of a second transaction. A `settlement_pending` outcome is
-not replayed: for an hour, a retry waits on the transaction already broadcast
-and reports how it ended, settled or still pending, without broadcasting again.
+10 minutes instead of a second transaction. A v2 `settlement_pending` outcome
+is not replayed: for an hour, a retry waits on the transaction already
+broadcast and reports how it ended, settled or still pending, without
+broadcasting again. The SDK's v1 schemes keep no pending state, so a v1 pending
+outcome is replayed like any other.
 A send that errors after the node accepted it (a lost reply) is recognized by
 its hash, so it is not reported as unsent.
 

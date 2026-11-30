@@ -10,12 +10,6 @@ const (
 	ReasonAssetNotAllowed = "asset_not_allowed"
 )
 
-// ReasonSettlementPending is the protocol's reason for a settlement whose
-// transaction was broadcast but not confirmed in time. It is not a verdict:
-// the transaction may still land, and the mechanism reconciles a retry of the
-// same payment against it instead of broadcasting again.
-const ReasonSettlementPending = "settlement_pending"
-
 // VerificationError means the payment is not valid. It is an error rather than
 // a result flag because there is nothing to act on besides the reason — and it
 // keeps "the payment is bad" from being mistaken for "verification did not
@@ -48,6 +42,12 @@ func (e *VerificationError) WithDetail(detail string) *VerificationError {
 // when settlement got as far as broadcasting, so a caller can look up a
 // transaction that was sent but then failed.
 //
+// Reconcilable marks a failure that is not a verdict: the transaction was
+// broadcast but not confirmed in time, so it may still land, and the
+// mechanism will answer a retry of the same payment by waiting on that
+// transaction rather than broadcasting another. Only the processor knows
+// which payments it can reconcile.
+//
 // Message is sent to the caller; detail is for the log only (see WithDetail).
 type SettlementError struct {
 	Reason      string
@@ -55,7 +55,9 @@ type SettlementError struct {
 	Payer       string
 	Network     string
 	Transaction string
-	detail      string
+	// Reconcilable: see the type comment.
+	Reconcilable bool
+	detail       string
 }
 
 func (e *SettlementError) Error() string { return describe(e.Reason, e.Message, e.detail) }

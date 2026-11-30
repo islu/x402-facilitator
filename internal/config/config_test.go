@@ -1,6 +1,7 @@
 package config
 
 import (
+	"log/slog"
 	"testing"
 	"time"
 
@@ -94,6 +95,17 @@ func Test_Load(t *testing.T) {
 			},
 			assert: func(t *testing.T, cfg *Config) {
 				assert.Empty(t, cfg.EVMNetworks[0].V1Alias)
+			},
+		},
+		{
+			name: "log levels are read case-insensitively, warning included",
+			env: map[string]string{
+				"EVM_RPC_URLS":    "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY": "0xabc",
+				"LOG_LEVEL":       "Warning",
+			},
+			assert: func(t *testing.T, cfg *Config) {
+				assert.Equal(t, slog.LevelWarn, cfg.LogLevel)
 			},
 		},
 		{
@@ -234,6 +246,16 @@ func Test_Load_Errors(t *testing.T) {
 			name:    "no networks configured",
 			env:     map[string]string{},
 			wantErr: "no networks configured",
+		},
+		{
+			// A typo used to log at info, hiding the debug output it asked for.
+			name: "an unreadable log level",
+			env: map[string]string{
+				"EVM_RPC_URLS":    "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY": "0xabc",
+				"LOG_LEVEL":       "verbose",
+			},
+			wantErr: "LOG_LEVEL",
 		},
 		{
 			name:    "a network without a key",

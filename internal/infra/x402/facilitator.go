@@ -17,6 +17,7 @@ import (
 	svmmech "github.com/x402-foundation/x402/go/v2/mechanisms/svm"
 	exactsvm "github.com/x402-foundation/x402/go/v2/mechanisms/svm/exact/facilitator"
 	exactsvmv1 "github.com/x402-foundation/x402/go/v2/mechanisms/svm/exact/v1/facilitator"
+	"github.com/x402-foundation/x402/go/v2/types"
 
 	"github.com/islu/x402-facilitator/internal/config"
 	"github.com/islu/x402-facilitator/internal/domain/payment"
@@ -139,7 +140,7 @@ func (p *Processor) Verify(ctx context.Context, req payment.Request) (payment.Ve
 func (p *Processor) Settle(ctx context.Context, req payment.Request) (payment.SettleResult, error) {
 	result, err := p.facilitator.Settle(ctx, req.Payload, req.Requirements)
 	if err != nil {
-		return payment.SettleResult{}, translateSettleError(err)
+		return payment.SettleResult{}, translateSettleError(err, reconcilable(req))
 	}
 
 	return payment.SettleResult{
@@ -151,6 +152,14 @@ func (p *Processor) Settle(ctx context.Context, req payment.Request) (payment.Se
 		Extensions:  result.Extensions,
 		Extra:       result.Extra,
 	}, nil
+}
+
+// reconcilable reports whether the scheme settling req keeps a pending
+// settlement for its retry: the v2 schemes share the pending store, the v1
+// schemes have none in this SDK version.
+func reconcilable(req payment.Request) bool {
+	version, err := types.DetectVersion(req.Payload)
+	return err == nil && version >= 2
 }
 
 // Supported lists the registered payment kinds.

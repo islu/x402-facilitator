@@ -8,11 +8,11 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/big"
 	"net/netip"
 	"os"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -131,7 +131,6 @@ func Load() (*Config, error) { //nolint:gocognit // a flat list of settings, eac
 	cfg := &Config{
 		Port:                    envString("PORT", "4022"),
 		AdminPort:               envString("ADMIN_PORT", "9090"),
-		LogLevel:                parseLogLevel(envString("LOG_LEVEL", "info")),
 		TrustedProxies:          splitList(os.Getenv("TRUSTED_PROXIES")),
 		EIP6492AllowedFactories: splitList(os.Getenv("EIP6492_ALLOWED_FACTORIES")),
 	}
@@ -166,6 +165,9 @@ func Load() (*Config, error) { //nolint:gocognit // a flat list of settings, eac
 		if !validProxy(proxy) {
 			fail("TRUSTED_PROXIES: %q is not an IP address or CIDR range", proxy)
 		}
+	}
+	if cfg.LogLevel, err = parseLogLevel(envString("LOG_LEVEL", "info")); err != nil {
+		fail("%v", err)
 	}
 	if cfg.VerifyTimeout, err = envDuration("VERIFY_TIMEOUT", 30*time.Second); err != nil {
 		fail("%v", err)
@@ -299,7 +301,7 @@ func Load() (*Config, error) { //nolint:gocognit // a flat list of settings, eac
 
 // SettleOutcomeBudget is how long an EVM settlement may run past SETTLE_TIMEOUT
 // to cancel a transaction whose receipt never came and learn which of the two
-// landed (outcomeBudget in internal/infra/chain/evm/signer.go).
+// landed. The EVM signer's giveUp uses it as its budget.
 const SettleOutcomeBudget = 30 * time.Second
 
 // SettleDrain is the longest a settlement can still be running after it
@@ -434,12 +436,7 @@ func parseNetworkMap(name string) (map[string]string, error) {
 // sortedKeys returns map keys in a stable order, so /supported output and
 // startup logs do not reshuffle between runs.
 func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	return slices.Sorted(maps.Keys(m))
 }
 
 func splitList(raw string) []string {
@@ -537,15 +534,16 @@ func envGweiAsWei(name string) (*big.Int, error) {
 	return gwei.Mul(gwei, big.NewInt(1e9)), nil
 }
 
-func parseLogLevel(raw string) slog.Level {
-	switch strings.ToLower(raw) {
-	case "debug":
-		return slog.LevelDebug
-	case "warn", "warning":
-		return slog.LevelWarn
-	case "error":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
+// parseLogLevel reads a slog level name (debug, info, warn, error, case
+// insensitive, also "warning"). Like every other setting, a value it cannot
+// read fails the boot rather than silently logging at another level.
+func parseLogLevel(raw string) (slog.Level, error) {
+	if strings.EqualFold(strings.TrimSpace(raw), "warning") {
+		raw = "warn"
 	}
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(strings.TrimSpace(raw))); err != nil {
+		return 0, fmt.Errorf("LOG_LEVEL: %q is not one of debug, info, warn, error", raw)
+	}
+	return level, nil
 }

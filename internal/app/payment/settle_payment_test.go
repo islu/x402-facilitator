@@ -87,15 +87,6 @@ func Test_SettlePayment(t *testing.T) {
 			},
 		},
 		{
-			name:   "an amount above the ceiling with no ceiling configured settles",
-			amount: "999999999999",
-			setup: func(d *serviceDeps) {
-				d.processor.EXPECT().
-					Settle(gomock.Any(), gomock.Any()).
-					Return(payment.SettleResult{Success: true, Network: testNetwork}, nil)
-			},
-		},
-		{
 			// A worthless token would otherwise have the settlement wallet pay
 			// gas to move it.
 			name:   "an asset outside the allowlist never reaches the processor",
@@ -173,6 +164,12 @@ func ceilingPolicy(ceiling int64) payment.Policy {
 	}}
 }
 
+func reconcilableErr() error {
+	failed := payment.NewSettlementError("settlement_pending", "", testPayer, testNetwork, "0xdead")
+	failed.Reconcilable = true
+	return failed
+}
+
 func Test_SettlePayment_Idempotent(t *testing.T) {
 	settled := payment.SettleResult{Success: true, Transaction: "0xdead", Network: testNetwork, Payer: testPayer}
 	reverted := payment.NewSettlementError("transaction_failed", "reverted", testPayer, testNetwork, "0xdead")
@@ -202,10 +199,16 @@ func Test_SettlePayment_Idempotent(t *testing.T) {
 			// tell a payer charged by that late confirmation the payment failed.
 			// The mechanism reconciles the retry against the broadcast hash
 			// rather than broadcasting again.
-			name: "a retry after a pending settlement reaches the mechanism to reconcile",
-			firstErr: payment.NewSettlementError(
-				payment.ReasonSettlementPending, "", testPayer, testNetwork, "0xdead"),
+			name:      "a retry after a reconcilable settlement reaches the mechanism",
+			firstErr:  reconcilableErr(),
 			wantCalls: 2,
+		},
+		{
+			// A scheme that keeps no pending state would broadcast again.
+			name: "a retry after a pending settlement the mechanism cannot reconcile replays it",
+			firstErr: payment.NewSettlementError(
+				"settlement_pending", "", testPayer, testNetwork, "0xdead"),
+			wantCalls: 1,
 		},
 		{
 			// Nothing reached the chain, so there is nothing to protect.

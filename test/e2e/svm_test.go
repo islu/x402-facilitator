@@ -6,6 +6,7 @@ import (
 	"context"
 	"os/exec"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -86,6 +87,7 @@ func (s *svmSetup) requirements(mint solana.PublicKey, amount string) types.Paym
 }
 
 func TestSVMSettle(t *testing.T) {
+	t.Parallel()
 	s, f := newSVMSetup(t)
 	v := s.validator
 	body := s.pay("10000")
@@ -110,6 +112,7 @@ func TestSVMSettle(t *testing.T) {
 }
 
 func TestSVMPolicyRejectsWithoutFees(t *testing.T) {
+	t.Parallel()
 	s, f := newSVMSetup(t)
 	v := s.validator
 
@@ -140,8 +143,15 @@ type validator struct {
 	rpc     *rpc.Client
 }
 
+// validatorMu runs one validator at a time: besides the ports passed below, a
+// validator binds the port after its RPC port and a dynamic range that two
+// instances would contend for. The SVM tests still run alongside the EVM ones.
+var validatorMu sync.Mutex
+
 func startValidator(t *testing.T) *validator {
 	t.Helper()
+	validatorMu.Lock()
+	t.Cleanup(validatorMu.Unlock) // registered first, so it runs after the kill below
 	rpcPort := freePort(t)
 	cmd := exec.Command("solana-test-validator",
 		"--ledger", t.TempDir(),

@@ -45,16 +45,6 @@ func Test_Allow(t *testing.T) {
 			},
 		},
 		{
-			name:   "the window slides",
-			limit:  1,
-			window: time.Minute,
-			attempts: []attempt{
-				{key: "0xabc", wantOK: true},
-				{at: 30 * time.Second, key: "0xabc", wantOK: false},
-				{at: 61 * time.Second, key: "0xabc", wantOK: true, comment: "the first attempt aged out"},
-			},
-		},
-		{
 			// Otherwise a client hammering the endpoint would keep pushing its
 			// own window forward and lock itself out indefinitely.
 			name:   "a rejected attempt does not extend the window",

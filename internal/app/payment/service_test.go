@@ -102,14 +102,12 @@ type disabledLimiter struct{}
 func (disabledLimiter) Allow(string) bool    { return true }
 func (disabledLimiter) Exceeded(string) bool { return false }
 
-// countingLimiter allows the first n recorded calls and records the keys it saw.
+// countingLimiter allows the first n recorded calls.
 type countingLimiter struct {
 	remaining int
-	keys      []string
 }
 
-func (l *countingLimiter) Allow(key string) bool {
-	l.keys = append(l.keys, key)
+func (l *countingLimiter) Allow(string) bool {
 	if l.remaining <= 0 {
 		return false
 	}

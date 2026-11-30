@@ -120,6 +120,7 @@ func prepareEVM(t *testing.T) (*evmSetup, []string) {
 }
 
 func TestEVMSettle(t *testing.T) {
+	t.Parallel()
 	s, f := newEVMSetup(t)
 	body := s.pay("10000")
 
@@ -147,6 +148,7 @@ func TestEVMSettle(t *testing.T) {
 }
 
 func TestEVMPolicyRejectsWithoutGas(t *testing.T) {
+	t.Parallel()
 	s, f := newEVMSetup(t)
 
 	tests := []struct {
@@ -172,6 +174,7 @@ func TestEVMPolicyRejectsWithoutGas(t *testing.T) {
 // stops blocking the wallet. Once the cancellation lands, the caller sees the
 // original hash and a failure; the payer is not charged.
 func TestEVMStuckSettlementIsCancelled(t *testing.T) {
+	t.Parallel()
 	s, f := newEVMSetup(t, "RECEIPT_TIMEOUT=2s")
 	body := s.pay("10000")
 
@@ -210,6 +213,7 @@ func TestEVMStuckSettlementIsCancelled(t *testing.T) {
 // that already holds the original payment can still mine it. The payer is then
 // charged, so the caller must hear that the payment settled.
 func TestEVMStuckSettlementLandsAnyway(t *testing.T) {
+	t.Parallel()
 	s, f := newEVMSetup(t, "RECEIPT_TIMEOUT=2s")
 	body := s.pay("10000")
 
@@ -240,6 +244,7 @@ func TestEVMStuckSettlementLandsAnyway(t *testing.T) {
 // headroom its fee cap leaves for a rising base fee. A market priced under the
 // cap settles, with the fee cap trimmed to it.
 func TestEVMFeeCapBelowHeadroom(t *testing.T) {
+	t.Parallel()
 	const maxGwei = 30
 	s, f := newEVMSetup(t, fmt.Sprintf("MAX_GAS_PRICE_GWEI=%d", maxGwei))
 
@@ -261,6 +266,7 @@ func TestEVMFeeCapBelowHeadroom(t *testing.T) {
 // The wallet must resync instead of numbering every later transaction past the
 // gap, where none of them could ever be mined.
 func TestEVMDroppedSettlementDoesNotBlockTheWallet(t *testing.T) {
+	t.Parallel()
 	s, f := newEVMSetup(t, "RECEIPT_TIMEOUT=2s")
 	body := s.pay("10000")
 
@@ -287,6 +293,7 @@ func TestEVMDroppedSettlementDoesNotBlockTheWallet(t *testing.T) {
 // caller was answered. A retry must then hear that the payment settled, with
 // the original hash, and must not broadcast again.
 func TestEVMPendingSettlementLandsBeforeTheRetry(t *testing.T) {
+	t.Parallel()
 	s, f := newEVMSetup(t, "RECEIPT_TIMEOUT=2s")
 	body := s.pay("10000")
 
@@ -320,6 +327,7 @@ func TestEVMPendingSettlementLandsBeforeTheRetry(t *testing.T) {
 // retry broadcast a second transaction (gas twice) and tell a charged payer
 // the payment failed.
 func TestEVMBroadcastErrorAfterAcceptance(t *testing.T) {
+	t.Parallel()
 	s, env := prepareEVM(t)
 	node := newLossyRPC(t, s.chain.url)
 	f := startFacilitator(t, append(env, "EVM_RPC_URLS="+evmNetwork+"="+node.URL)...)
@@ -344,7 +352,6 @@ type lossyRPC struct {
 	*httptest.Server
 	mu    sync.Mutex
 	sends int
-	lostN int
 }
 
 func newLossyRPC(t *testing.T, upstream string) *lossyRPC {
@@ -384,18 +391,14 @@ func (p *lossyRPC) drop() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.sends++
-	if p.sends > 1 {
-		return false
-	}
-	p.lostN++
-	return true
+	return p.sends == 1
 }
 
 // lost is how many replies were lost.
 func (p *lossyRPC) lost() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.lostN
+	return min(p.sends, 1)
 }
 
 // ── Chain ────────────────────────────────────────────────────────────────────

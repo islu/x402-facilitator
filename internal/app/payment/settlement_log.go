@@ -108,12 +108,13 @@ func (l *settlementLog) begin(key string) (*settlementEntry, bool) {
 // after a transaction was broadcast. Anything else — a policy refusal, an RPC
 // outage before broadcast — is forgotten, so a retry gets a fresh attempt.
 //
-// A pending settlement (broadcast, not confirmed in time) is forgotten too,
-// though it carries a hash: replaying it would tell a payer charged by a late
-// confirmation that the payment never settled. Its retry goes to the
-// mechanism, which finds the broadcast hash in its pending-settlement store
-// and waits on that transaction again instead of sending another, so the retry
-// sees the original hash, settled or still pending.
+// A reconcilable failure (broadcast, not confirmed in time, and the mechanism
+// can pick it up again) is forgotten too, though it carries a hash: replaying
+// it would tell a payer charged by a late confirmation that the payment never
+// settled. Its retry goes to the mechanism, which waits on the broadcast
+// transaction instead of sending another, so the retry sees the original hash,
+// settled or still pending. A pending failure the mechanism cannot reconcile
+// is kept and replayed: a retry would broadcast a second transaction.
 func (l *settlementLog) finish(key string, entry *settlementEntry, result payment.SettleResult, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -122,8 +123,7 @@ func (l *settlementLog) finish(key string, entry *settlementEntry, result paymen
 	close(entry.done)
 
 	var failed *payment.SettlementError
-	final := errors.As(err, &failed) && failed.Transaction != "" &&
-		failed.Reason != payment.ReasonSettlementPending
+	final := errors.As(err, &failed) && failed.Transaction != "" && !failed.Reconcilable
 	if err != nil && !final {
 		delete(l.entries, key)
 	}

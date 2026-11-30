@@ -8,6 +8,7 @@
 package payment
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"math/big"
@@ -96,10 +97,7 @@ func (s *Service) recordPayer(meta payment.Metadata) {
 // reasonLabel keeps unknown failure reasons out of the metric label space,
 // which would otherwise grow without bound.
 func reasonLabel(reason string) string {
-	if reason == "" {
-		return "unknown"
-	}
-	return reason
+	return cmp.Or(reason, "unknown")
 }
 
 // logAmount renders an amount for the log. It is digits only, but as long as
