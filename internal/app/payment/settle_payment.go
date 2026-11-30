@@ -57,7 +57,7 @@ var errSettlementAborted = errors.New("settlement aborted before it reported an 
 // once the transaction is broadcast the facilitator has spent gas and the payer
 // may have been charged, whatever happens next.
 func (s *Service) settle(ctx context.Context, req payment.Request) (payment.SettleResult, error) {
-	meta := payment.ParseMetadata(req)
+	meta := s.processor.Describe(req)
 
 	if s.rateLimited("settle", meta) {
 		s.logger.WarnContext(ctx, "settle rate limited",
@@ -96,7 +96,8 @@ func (s *Service) settle(ctx context.Context, req payment.Request) (payment.Sett
 	}
 
 	s.metrics.Inc(metricSettlements, telemetry.Labels{
-		"network": s.labels.network.label(result.Network),
+		// meta's network, not the SDK's echo: a v1 payment's echo is the alias.
+		"network": s.labels.network.label(cmp.Or(meta.Network, result.Network)),
 		"scheme":  s.labels.scheme.label(meta.Scheme),
 		"success": "true",
 	})
@@ -104,7 +105,7 @@ func (s *Service) settle(ctx context.Context, req payment.Request) (payment.Sett
 	// The only point where the transaction hash and the payer are both known —
 	// extend here to record settlements in a durable store.
 	s.logger.InfoContext(ctx, "payment settled",
-		"network", telemetry.LogValue(result.Network),
+		"network", telemetry.LogValue(cmp.Or(meta.Network, result.Network)),
 		"scheme", telemetry.LogValue(meta.Scheme),
 		"transaction", telemetry.LogValue(result.Transaction),
 		"payer", telemetry.LogValue(result.Payer),
@@ -124,7 +125,7 @@ func (s *Service) recordSettleFailure(ctx context.Context, meta payment.Metadata
 		return
 	}
 
-	network := cmp.Or(failed.Network, meta.Network)
+	network := cmp.Or(meta.Network, failed.Network) // CAIP-2, also for v1
 	s.metrics.Inc(metricSettlements, telemetry.Labels{
 		"network": s.labels.network.label(network),
 		"scheme":  s.labels.scheme.label(meta.Scheme),

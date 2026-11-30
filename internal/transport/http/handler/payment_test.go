@@ -61,6 +61,9 @@ func newTestServer(ctrl *gomock.Controller, clients ratelimit.Limiter) testServe
 
 	// NewService reads the supported kinds once, to bound metric labels; tests
 	// that exercise /supported or /readyz set their own expectation after this.
+	processor.EXPECT().Describe(gomock.Any()).Return(payment.Metadata{
+		Version: 2, Scheme: "exact", Network: testNetwork,
+	}).AnyTimes()
 	processor.EXPECT().Supported(gomock.Any()).Return(payment.Supported{
 		Kinds: []payment.Kind{{Version: 2, Scheme: "exact", Network: testNetwork}},
 	})

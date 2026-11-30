@@ -41,6 +41,8 @@ type sdkFacilitator interface {
 type Processor struct {
 	facilitator sdkFacilitator
 	pending     *pendingStore
+	// caip2 maps each registered v1 alias to its CAIP-2 network.
+	caip2 map[string]string
 	// onchain reports a Solana transaction confirmation saw fail on-chain.
 	onchain []onchainFailures
 }
@@ -134,7 +136,18 @@ func NewProcessor(
 	for _, signer := range svmSigners {
 		onchain = append(onchain, signer)
 	}
-	return &Processor{facilitator: facilitator, pending: pending, onchain: onchain}
+	caip2 := map[string]string{}
+	for _, n := range cfg.EVMNetworks {
+		if n.V1Alias != "" {
+			caip2[n.V1Alias] = n.Network
+		}
+	}
+	for _, n := range cfg.SVMNetworks {
+		if n.V1Alias != "" {
+			caip2[n.V1Alias] = n.Network
+		}
+	}
+	return &Processor{facilitator: facilitator, pending: pending, caip2: caip2, onchain: onchain}
 }
 
 // Verify checks a payment signature against its requirements.

@@ -21,12 +21,15 @@ type Request struct {
 }
 
 // Metadata is the slice of a Request the facilitator reads for itself: enough
-// to apply policy, label metrics and write useful logs. It is best-effort —
-// the authoritative validation happens inside the payment mechanism.
+// to apply policy, label metrics and write useful logs. Processor.Describe
+// reads it; it is best-effort — the authoritative validation happens inside
+// the payment mechanism.
 type Metadata struct {
 	// Version is the x402 protocol version, 1 or 2. Zero if undetermined.
 	Version int
 	Scheme  string
+	// Network is the CAIP-2 identifier, also for a v1 payment that names its
+	// network by the legacy alias, so policy, quotas and metrics see one name.
 	Network string
 	// Asset is the token the requirements ask for (an ERC-20 contract or an
 	// SPL mint), hex addresses lowercased. Empty if absent.

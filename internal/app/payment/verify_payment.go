@@ -17,7 +17,7 @@ import (
 // error means verification could not be completed, which callers must treat
 // differently — the first rejects the buyer, the second is worth retrying.
 func (s *Service) VerifyPayment(ctx context.Context, req payment.Request) (payment.VerifyResult, error) {
-	meta := payment.ParseMetadata(req)
+	meta := s.processor.Describe(req)
 
 	if s.rateLimited("verify", meta) {
 		s.logger.WarnContext(ctx, "verify rate limited",

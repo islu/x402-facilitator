@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"maps"
+	"math/big"
 	"slices"
 	"strings"
 	"testing"
@@ -40,8 +41,10 @@ type serviceDeps struct {
 }
 
 func newServiceDeps(ctrl *gomock.Controller) serviceDeps {
+	processor := mocks.NewMockProcessor(ctrl)
+	processor.EXPECT().Describe(gomock.Any()).DoAndReturn(describe).AnyTimes()
 	return serviceDeps{
-		processor: mocks.NewMockProcessor(ctrl),
+		processor: processor,
 		limiter:   disabledLimiter{},
 		metrics:   discardRecorder{},
 		policy:    payment.Policy{},
@@ -93,6 +96,34 @@ func evmRequest(t *testing.T, amount string) payment.Request {
 	}
 
 	return payment.Request{Payload: payload, Requirements: requirements}
+}
+
+// describe stands in for Processor.Describe on the documents these tests
+// build: the requirements' kind, asset and amount, and the EIP-3009 payer. The
+// real decoding is infra/x402's, tested there.
+func describe(req payment.Request) payment.Metadata {
+	var requirements struct {
+		Scheme, Network, Asset, Amount string
+	}
+	var payload struct {
+		X402Version int `json:"x402Version"`
+		Payload     struct {
+			Authorization struct {
+				From string `json:"from"`
+			} `json:"authorization"`
+		} `json:"payload"`
+	}
+	_ = json.Unmarshal(req.Requirements, &requirements)
+	_ = json.Unmarshal(req.Payload, &payload)
+	meta := payment.Metadata{
+		Version: payload.X402Version,
+		Scheme:  requirements.Scheme,
+		Network: requirements.Network,
+		Asset:   payment.NormalizeAddress(requirements.Asset),
+		Payer:   payment.NormalizeAddress(payload.Payload.Authorization.From),
+	}
+	meta.Amount, _ = new(big.Int).SetString(requirements.Amount, 10)
+	return meta
 }
 
 // disabledLimiter is the default: tests that care about rate limiting install

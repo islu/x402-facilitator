@@ -19,4 +19,11 @@ type Processor interface {
 	Settle(ctx context.Context, req Request) (SettleResult, error)
 	// Supported lists the payment kinds this processor can handle.
 	Supported(ctx context.Context) Supported
+	// Describe reads the Metadata the facilitator applies policy to, decoding
+	// the documents exactly as Verify and Settle will — so the allowlist judges
+	// the asset and amount that would be settled — and naming the network by
+	// its CAIP-2 id whatever protocol version the payment uses. It is
+	// best-effort: an unreadable field is left empty, and the mechanism, which
+	// owns validation, rejects the document with a precise reason.
+	Describe(req Request) Metadata
 }

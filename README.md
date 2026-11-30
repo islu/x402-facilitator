@@ -277,7 +277,8 @@ before the first confirms, and the RPC reports success both times. The shared
 histograms for verify and settle. Alert on settlement failure rate and confirmation
 latency, not just error counts. The `network` and `scheme` labels carry only
 registered kinds; a request naming anything else is counted under `other`, so
-callers cannot add series.
+callers cannot add series. A v1 payment is labeled, logged and policed under its
+CAIP-2 network (`eip155:84532`, not `base-sepolia`).
 
 ## Layout
 
