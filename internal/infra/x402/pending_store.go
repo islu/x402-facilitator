@@ -69,6 +69,19 @@ func (s *pendingStore) Delete(_ context.Context, key string) error {
 	return nil
 }
 
+// forgetTransaction drops every entry waiting on txHash, for a transaction
+// known to have failed for good.
+func (s *pendingStore) forgetTransaction(txHash string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for key, entry := range s.entries {
+		if entry.txHash == txHash {
+			delete(s.entries, key)
+		}
+	}
+}
+
 func (s *pendingStore) pruneLocked() {
 	cutoff := s.now().Add(-pendingRetention)
 	for key, entry := range s.entries {

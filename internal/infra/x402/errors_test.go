@@ -1,9 +1,13 @@
 package x402
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
+
+	solana "github.com/gagliardetto/solana-go"
+	exactsvm "github.com/x402-foundation/x402/go/v2/mechanisms/svm/exact/facilitator"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -157,4 +161,48 @@ func Test_reconcilable(t *testing.T) {
 	assert.True(t, reconcilable(payment.Request{Payload: []byte(`{"x402Version":2}`)}))
 	assert.False(t, reconcilable(payment.Request{Payload: []byte(`{"x402Version":1}`)}))
 	assert.False(t, reconcilable(payment.Request{Payload: []byte(`not json`)}))
+}
+
+type fakeOnchain map[solana.Signature]string
+
+func (f fakeOnchain) TakeOnchainFailure(sig solana.Signature) (string, bool) {
+	msg, ok := f[sig]
+	delete(f, sig)
+	return msg, ok
+}
+
+// The SDK reports a Solana transaction that failed on-chain as pending; the
+// processor must answer with the final failure instead, or the resource server
+// waits for a payment that will never land.
+func Test_onchainFailure(t *testing.T) {
+	sig := solana.Signature{9, 9, 9}
+	pendingErr := x402sdk.NewSettleError(x402sdk.ErrSettlementPending, "payer", "solana:test", sig.String(), "not confirmed")
+
+	t.Run("a failed transaction becomes a final failure", func(t *testing.T) {
+		store := newPendingStore()
+		require.NoError(t, store.Set(context.Background(), "message-hash", sig.String()))
+		p := &Processor{pending: store, onchain: []onchainFailures{fakeOnchain{sig: "failed on-chain: InstructionError"}}}
+
+		err := p.onchainFailure(pendingErr)
+
+		var failed *payment.SettlementError
+		require.ErrorAs(t, err, &failed)
+		assert.Equal(t, exactsvm.ErrTransactionFailed, failed.Reason)
+		assert.Equal(t, sig.String(), failed.Transaction)
+		assert.False(t, failed.Reconcilable)
+		assert.Contains(t, failed.Error(), "InstructionError")
+		_, ok, _ := store.Get(context.Background(), "message-hash")
+		assert.False(t, ok, "a retry must not wait on it again")
+	})
+
+	t.Run("a transaction still unconfirmed stays pending", func(t *testing.T) {
+		p := &Processor{pending: newPendingStore(), onchain: []onchainFailures{fakeOnchain{}}}
+		assert.NoError(t, p.onchainFailure(pendingErr))
+	})
+
+	t.Run("an EVM hash is not a Solana signature", func(t *testing.T) {
+		p := &Processor{pending: newPendingStore(), onchain: []onchainFailures{fakeOnchain{}}}
+		evm := x402sdk.NewSettleError(x402sdk.ErrSettlementPending, "payer", "eip155:1", "0xdead", "")
+		assert.NoError(t, p.onchainFailure(evm))
+	})
 }

@@ -20,8 +20,9 @@ func ProvideSigners(ctx context.Context, cfg *config.Config) (Signers, error) {
 
 	for _, network := range cfg.SVMNetworks {
 		signer, err := New(ctx, network.Network, Config{
-			PrivateKey: network.PrivateKey,
-			RPCURL:     network.RPCURL,
+			PrivateKey:     network.PrivateKey,
+			RPCURL:         network.RPCURL,
+			ConfirmTimeout: cfg.ReceiptTimeout,
 		})
 		if err != nil {
 			return nil, err

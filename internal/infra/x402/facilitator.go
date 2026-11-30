@@ -8,7 +8,10 @@ package x402
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+
+	solana "github.com/gagliardetto/solana-go"
 
 	x402sdk "github.com/x402-foundation/x402/go/v2"
 	exactevm "github.com/x402-foundation/x402/go/v2/mechanisms/evm/exact/facilitator"
@@ -37,6 +40,15 @@ type sdkFacilitator interface {
 // Processor implements payment.Processor on top of the x402 SDK.
 type Processor struct {
 	facilitator sdkFacilitator
+	pending     *pendingStore
+	// onchain reports a Solana transaction confirmation saw fail on-chain.
+	onchain []onchainFailures
+}
+
+// onchainFailures is the part of a Solana signer that remembers transactions
+// that failed on-chain (svm.Signer.TakeOnchainFailure).
+type onchainFailures interface {
+	TakeOnchainFailure(signature solana.Signature) (string, bool)
 }
 
 var _ payment.Processor = (*Processor)(nil)
@@ -118,7 +130,11 @@ func NewProcessor(
 		)
 	}
 
-	return &Processor{facilitator: facilitator}
+	onchain := make([]onchainFailures, 0, len(svmSigners))
+	for _, signer := range svmSigners {
+		onchain = append(onchain, signer)
+	}
+	return &Processor{facilitator: facilitator, pending: pending, onchain: onchain}
 }
 
 // Verify checks a payment signature against its requirements.
@@ -140,6 +156,9 @@ func (p *Processor) Verify(ctx context.Context, req payment.Request) (payment.Ve
 func (p *Processor) Settle(ctx context.Context, req payment.Request) (payment.SettleResult, error) {
 	result, err := p.facilitator.Settle(ctx, req.Payload, req.Requirements)
 	if err != nil {
+		if failed := p.onchainFailure(err); failed != nil {
+			return payment.SettleResult{}, failed
+		}
 		return payment.SettleResult{}, translateSettleError(err, reconcilable(req))
 	}
 
@@ -152,6 +171,34 @@ func (p *Processor) Settle(ctx context.Context, req payment.Request) (payment.Se
 		Extensions:  result.Extensions,
 		Extra:       result.Extra,
 	}, nil
+}
+
+// onchainFailure turns a settlement_pending answer for a Solana transaction
+// that failed on-chain into the final failure it is.
+//
+// The SDK's exact scheme reports any confirmation error as pending and keeps
+// the signature for a retry, which would then wait on a transaction that can
+// no longer land and answer pending again until the entry expires — telling
+// the resource server to wait for a payment that will never arrive. The payer
+// was not charged. The pending entry is dropped and the failure reported with
+// its signature, which the settlement log then replays to retries.
+func (p *Processor) onchainFailure(err error) error {
+	var settleErr *x402sdk.SettleError
+	if !errors.As(err, &settleErr) || settleErr.ErrorReason != x402sdk.ErrSettlementPending {
+		return nil
+	}
+	signature, sigErr := solana.SignatureFromBase58(settleErr.Transaction)
+	if sigErr != nil {
+		return nil // not a Solana transaction
+	}
+	for _, signer := range p.onchain {
+		if msg, ok := signer.TakeOnchainFailure(signature); ok {
+			p.pending.forgetTransaction(settleErr.Transaction)
+			return payment.NewSettlementError(exactsvm.ErrTransactionFailed, "",
+				settleErr.Payer, string(settleErr.Network), settleErr.Transaction).WithDetail(msg)
+		}
+	}
+	return nil
 }
 
 // reconcilable reports whether the scheme settling req keeps a pending
