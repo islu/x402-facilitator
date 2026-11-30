@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -302,6 +303,32 @@ func Test_SettlePayment_CallerCancelDoesNotReachMechanism(t *testing.T) {
 	cancel()
 
 	result, err := svc.SettlePayment(ctx, evmRequest(t, "1000"))
+	require.NoError(t, err)
+	assert.Equal(t, "0xdead", result.Transaction)
+}
+
+// A panic in the mechanism must not leave the payment in flight forever: a
+// retry would otherwise wait on it until its deadline, every time.
+func Test_SettlePayment_PanicReleasesTheEntry(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	deps := newServiceDeps(ctrl)
+	calls := 0
+	deps.processor.EXPECT().Settle(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, payment.Request) (payment.SettleResult, error) {
+			calls++
+			if calls == 1 {
+				panic("mechanism bug")
+			}
+			return payment.SettleResult{Success: true, Transaction: "0xdead"}, nil
+		}).Times(2)
+	svc := newService(deps)
+	req := evmRequest(t, "1000")
+
+	assert.Panics(t, func() { _, _ = svc.SettlePayment(context.Background(), req) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, err := svc.SettlePayment(ctx, req)
 	require.NoError(t, err)
 	assert.Equal(t, "0xdead", result.Transaction)
 }

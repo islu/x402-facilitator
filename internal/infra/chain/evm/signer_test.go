@@ -301,3 +301,53 @@ func Test_replacementFees(t *testing.T) {
 		})
 	}
 }
+
+func Test_dynamicFees(t *testing.T) {
+	tests := []struct {
+		name             string
+		tip, baseFee     int64
+		maxFee           int64 // 0 is uncapped
+		wantTip, wantCap int64
+		wantErr          bool
+	}{
+		{
+			name: "uncapped leaves room for two base-fee rises",
+			tip:  2, baseFee: 40,
+			wantTip: 2, wantCap: 82,
+		},
+		{
+			name: "a cap above the padded fee changes nothing",
+			tip:  2, baseFee: 40, maxFee: 100,
+			wantTip: 2, wantCap: 82,
+		},
+		{
+			// The transaction pays base fee + tip (42), well under the cap; only
+			// the headroom is trimmed.
+			name: "a cap under the padding but over the price trims the headroom",
+			tip:  2, baseFee: 40, maxFee: 50,
+			wantTip: 2, wantCap: 50,
+		},
+		{
+			name: "a price over the cap is refused",
+			tip:  2, baseFee: 49, maxFee: 50,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var maxFee *big.Int
+			if tt.maxFee > 0 {
+				maxFee = big.NewInt(tt.maxFee)
+			}
+			tip, feeCap, err := dynamicFees(big.NewInt(tt.tip), big.NewInt(tt.baseFee), maxFee)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrGasPriceTooHigh)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantTip, tip.Int64())
+			assert.Equal(t, tt.wantCap, feeCap.Int64())
+		})
+	}
+}

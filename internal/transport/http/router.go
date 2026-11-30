@@ -26,6 +26,8 @@ func NewRouter(h *handler.Handler, cfg *config.Config, clients ratelimit.ClientL
 
 	// gin trusts every proxy by default, which would let any caller spoof its
 	// client IP through X-Forwarded-For — and with it dodge the IP rate limit.
+	// The error is ignored because config.Load already refused any entry gin
+	// cannot parse.
 	_ = router.SetTrustedProxies(cfg.TrustedProxies)
 
 	handler.RegisterPaymentRoutes(router, h, middleware.RateLimit(clients))

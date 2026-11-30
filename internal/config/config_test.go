@@ -333,6 +333,34 @@ func Test_Load_Errors(t *testing.T) {
 			},
 			wantErr: "ADMIN_PORT must differ from PORT",
 		},
+		{
+			// Falling back to the default 0 would turn a typo into no limit.
+			name: "a malformed rate limit",
+			env: map[string]string{
+				"EVM_RPC_URLS":          "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY":       "0xabc",
+				"RATE_LIMIT_PER_MINUTE": "60/min",
+			},
+			wantErr: "RATE_LIMIT_PER_MINUTE",
+		},
+		{
+			name: "a malformed boolean",
+			env: map[string]string{
+				"EVM_RPC_URLS":       "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY":    "0xabc",
+				"SIMULATE_IN_SETTLE": "yes",
+			},
+			wantErr: "is not a boolean",
+		},
+		{
+			name: "a trusted proxy that is not an address",
+			env: map[string]string{
+				"EVM_RPC_URLS":    "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY": "0xabc",
+				"TRUSTED_PROXIES": "10.0.0.0/8,loadbalancer",
+			},
+			wantErr: "TRUSTED_PROXIES",
+		},
 	}
 
 	for _, tt := range tests {

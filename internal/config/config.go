@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net/netip"
 	"os"
 	"slices"
 	"sort"
@@ -131,11 +132,8 @@ func Load() (*Config, error) { //nolint:gocognit // a flat list of settings, eac
 		Port:                    envString("PORT", "4022"),
 		AdminPort:               envString("ADMIN_PORT", "9090"),
 		LogLevel:                parseLogLevel(envString("LOG_LEVEL", "info")),
-		LogJSON:                 envBool("LOG_JSON", true),
 		TrustedProxies:          splitList(os.Getenv("TRUSTED_PROXIES")),
 		EIP6492AllowedFactories: splitList(os.Getenv("EIP6492_ALLOWED_FACTORIES")),
-		SimulateInSettle:        envBool("SIMULATE_IN_SETTLE", false),
-		GasLimit:                uint64(envInt("GAS_LIMIT", 300_000)),
 	}
 
 	var errs []string
@@ -143,7 +141,32 @@ func Load() (*Config, error) { //nolint:gocognit // a flat list of settings, eac
 		errs = append(errs, fmt.Sprintf(format, args...))
 	}
 
+	// A malformed number or flag fails the boot like every other setting:
+	// falling back to the default would, for the rate limits, silently turn a
+	// typo into "no limit".
 	var err error
+	if cfg.LogJSON, err = envBool("LOG_JSON", true); err != nil {
+		fail("%v", err)
+	}
+	if cfg.SimulateInSettle, err = envBool("SIMULATE_IN_SETTLE", false); err != nil {
+		fail("%v", err)
+	}
+	gasLimit, err := envInt("GAS_LIMIT", 300_000)
+	if err != nil {
+		fail("%v", err)
+	}
+	cfg.GasLimit = uint64(gasLimit)
+	if cfg.RateLimitPerMinute, err = envInt("RATE_LIMIT_PER_MINUTE", 0); err != nil {
+		fail("%v", err)
+	}
+	if cfg.RateLimitPerIPPerMinute, err = envInt("RATE_LIMIT_PER_IP_PER_MINUTE", 0); err != nil {
+		fail("%v", err)
+	}
+	for _, proxy := range cfg.TrustedProxies {
+		if !validProxy(proxy) {
+			fail("TRUSTED_PROXIES: %q is not an IP address or CIDR range", proxy)
+		}
+	}
 	if cfg.VerifyTimeout, err = envDuration("VERIFY_TIMEOUT", 30*time.Second); err != nil {
 		fail("%v", err)
 	}
@@ -182,8 +205,6 @@ func Load() (*Config, error) { //nolint:gocognit // a flat list of settings, eac
 		// failing beats silently dropping a limit the operator relied on.
 		fail("MAX_SETTLE_AMOUNT was replaced by per-asset limits: set ALLOWED_ASSETS=<network>/<asset>=<max>")
 	}
-	cfg.RateLimitPerMinute = envInt("RATE_LIMIT_PER_MINUTE", 0)
-	cfg.RateLimitPerIPPerMinute = envInt("RATE_LIMIT_PER_IP_PER_MINUTE", 0)
 	if cfg.AdminPort == cfg.Port {
 		fail("ADMIN_PORT must differ from PORT (%s): /metrics must not be public", cfg.Port)
 	}
@@ -213,7 +234,10 @@ func Load() (*Config, error) { //nolint:gocognit // a flat list of settings, eac
 		fail("%v", err)
 	}
 
-	enableV1 := envBool("ENABLE_V1", true)
+	enableV1, err := envBool("ENABLE_V1", true)
+	if err != nil {
+		fail("%v", err)
+	}
 	defaultEVMKey := strings.TrimSpace(os.Getenv("EVM_PRIVATE_KEY"))
 	defaultSVMKey := strings.TrimSpace(os.Getenv("SVM_PRIVATE_KEY"))
 
@@ -430,28 +454,38 @@ func envString(name, fallback string) string {
 	return fallback
 }
 
-func envInt(name string, fallback int) int {
+func envInt(name string, fallback int) (int, error) {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
-		return fallback
+		return fallback, nil
 	}
 	v, err := strconv.Atoi(raw)
 	if err != nil || v < 0 {
-		return fallback
+		return fallback, fmt.Errorf("%s: %q is not a non-negative integer", name, raw)
 	}
-	return v
+	return v, nil
 }
 
-func envBool(name string, fallback bool) bool {
+func envBool(name string, fallback bool) (bool, error) {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
-		return fallback
+		return fallback, nil
 	}
 	v, err := strconv.ParseBool(raw)
 	if err != nil {
-		return fallback
+		return fallback, fmt.Errorf("%s: %q is not a boolean (true or false)", name, raw)
 	}
-	return v
+	return v, nil
+}
+
+// validProxy reports whether entry is an IP address or CIDR range, the forms
+// gin's SetTrustedProxies accepts.
+func validProxy(entry string) bool {
+	if _, err := netip.ParsePrefix(entry); err == nil {
+		return true
+	}
+	_, err := netip.ParseAddr(entry)
+	return err == nil
 }
 
 func envDuration(name string, fallback time.Duration) (time.Duration, error) {

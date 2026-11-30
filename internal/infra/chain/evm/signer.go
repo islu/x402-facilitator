@@ -458,6 +458,13 @@ func (s *Signer) giveUp(ctx context.Context, hash common.Hash, cause, lastRPCErr
 	receipt, _ := s.pollReceipt(outcomeCtx, watch...)
 	switch {
 	case receipt == nil:
+		// reserveNonce only ever moves the local nonce up. If the node dropped
+		// this transaction (mempool eviction), every later nonce sits behind a
+		// gap that nothing fills, and each settlement after it would time out
+		// here too. Resync, so the next send takes the node's pending nonce and
+		// fills the gap; a transaction still in the mempool is counted in that
+		// nonce, so it is not reused.
+		s.invalidateNonce()
 		if cErr == nil {
 			err = fmt.Errorf("%w; cancellation %s sent, neither mined within %s", err, replacement.Hex(), outcomeBudget)
 		}
@@ -602,19 +609,35 @@ func (s *Signer) feesPerGas(ctx context.Context) (tip, feeCap *big.Int, err erro
 		if err != nil {
 			return nil, nil, fmt.Errorf("suggest gas tip: %w", err)
 		}
-		// Room for two base-fee increases (each block can rise 12.5%) so the
-		// transaction stays includable through a short fee spike.
-		feeCap = new(big.Int).Add(tip, new(big.Int).Mul(head.BaseFee, big.NewInt(2)))
-	} else {
-		gasPrice, priceErr := s.client.SuggestGasPrice(ctx)
-		if priceErr != nil {
-			return nil, nil, fmt.Errorf("suggest gas price: %w", priceErr)
-		}
-		tip, feeCap = gasPrice, gasPrice
+		return dynamicFees(tip, head.BaseFee, s.cfg.MaxFeePerGasWei)
 	}
 
-	if s.cfg.MaxFeePerGasWei != nil && feeCap.Cmp(s.cfg.MaxFeePerGasWei) > 0 {
-		return nil, nil, fmt.Errorf("%w: %s wei > %s wei", ErrGasPriceTooHigh, feeCap, s.cfg.MaxFeePerGasWei)
+	gasPrice, priceErr := s.client.SuggestGasPrice(ctx)
+	if priceErr != nil {
+		return nil, nil, fmt.Errorf("suggest gas price: %w", priceErr)
+	}
+	if s.cfg.MaxFeePerGasWei != nil && gasPrice.Cmp(s.cfg.MaxFeePerGasWei) > 0 {
+		return nil, nil, fmt.Errorf("%w: %s wei > %s wei", ErrGasPriceTooHigh, gasPrice, s.cfg.MaxFeePerGasWei)
+	}
+	return gasPrice, gasPrice, nil
+}
+
+// dynamicFees prices an EIP-1559 transaction from the suggested tip and the
+// latest base fee, under maxFee (nil is uncapped).
+//
+// The fee cap leaves room for two base-fee increases (each block can rise
+// 12.5%) so the transaction stays includable through a short fee spike. That
+// headroom is a bound, not the price: the transaction pays base fee + tip. So
+// maxFee refuses only a market whose current price is above it, and otherwise
+// trims the headroom to fit — comparing the padded cap instead would refuse
+// every base fee above about half the configured maximum.
+func dynamicFees(tip, baseFee, maxFee *big.Int) (*big.Int, *big.Int, error) {
+	feeCap := new(big.Int).Add(tip, new(big.Int).Mul(baseFee, big.NewInt(2)))
+	if maxFee != nil && feeCap.Cmp(maxFee) > 0 {
+		if price := new(big.Int).Add(baseFee, tip); price.Cmp(maxFee) > 0 {
+			return nil, nil, fmt.Errorf("%w: %s wei > %s wei", ErrGasPriceTooHigh, price, maxFee)
+		}
+		feeCap = new(big.Int).Set(maxFee)
 	}
 	if tip.Cmp(feeCap) > 0 {
 		tip = feeCap

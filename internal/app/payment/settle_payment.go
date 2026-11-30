@@ -32,10 +32,22 @@ func (s *Service) SettlePayment(ctx context.Context, req payment.Request) (payme
 		settleCtx, cancel = context.WithDeadline(settleCtx, deadline)
 		defer cancel()
 	}
-	result, err := s.settle(settleCtx, req)
-	s.settlements.finish(key, entry, result, err)
+
+	// finish runs even if settle panics (gin's recovery turns the panic into a
+	// 500): an entry left in flight would make every retry of this payment
+	// wait out its deadline until the process restarts. An aborted attempt is
+	// forgotten like an outage, so a retry gets a fresh attempt; if the panic
+	// came after a broadcast, the retry's transaction reverts on the used
+	// on-chain nonce and no hash reaches the caller for the aborted one.
+	result, err := payment.SettleResult{}, errSettlementAborted
+	defer func() { s.settlements.finish(key, entry, result, err) }()
+	result, err = s.settle(settleCtx, req)
 	return result, err
 }
+
+// errSettlementAborted is the outcome recorded for a settlement that ended
+// without one, by a panic.
+var errSettlementAborted = errors.New("settlement aborted before it reported an outcome")
 
 // settle runs local policy, then the mechanism.
 //
