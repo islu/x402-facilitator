@@ -14,6 +14,7 @@ import (
 	x402sdk "github.com/x402-foundation/x402/go/v2"
 
 	"github.com/islu/x402-facilitator/internal/domain/payment"
+	"github.com/islu/x402-facilitator/internal/infra/ledger"
 )
 
 var errRPCDown = errors.New("rpc endpoint unreachable")
@@ -179,11 +180,11 @@ func Test_onchainFailure(t *testing.T) {
 	pendingErr := x402sdk.NewSettleError(x402sdk.ErrSettlementPending, "payer", "solana:test", sig.String(), "not confirmed")
 
 	t.Run("a failed transaction becomes a final failure", func(t *testing.T) {
-		store := newPendingStore()
-		require.NoError(t, store.Set(context.Background(), "message-hash", sig.String()))
-		p := &Processor{pending: store, onchain: []onchainFailures{fakeOnchain{sig: "failed on-chain: InstructionError"}}}
+		store := ledger.NewMemory()
+		require.NoError(t, store.RecordPending(context.Background(), "message-hash", sig.String()))
+		p := &Processor{ledger: store, onchain: []onchainFailures{fakeOnchain{sig: "failed on-chain: InstructionError"}}}
 
-		err := p.onchainFailure(pendingErr)
+		err := p.onchainFailure(context.Background(), pendingErr)
 
 		var failed *payment.SettlementError
 		require.ErrorAs(t, err, &failed)
@@ -191,18 +192,18 @@ func Test_onchainFailure(t *testing.T) {
 		assert.Equal(t, sig.String(), failed.Transaction)
 		assert.False(t, failed.Reconcilable)
 		assert.Contains(t, failed.Error(), "InstructionError")
-		_, ok, _ := store.Get(context.Background(), "message-hash")
+		_, ok, _ := store.Pending(context.Background(), "message-hash")
 		assert.False(t, ok, "a retry must not wait on it again")
 	})
 
 	t.Run("a transaction still unconfirmed stays pending", func(t *testing.T) {
-		p := &Processor{pending: newPendingStore(), onchain: []onchainFailures{fakeOnchain{}}}
-		assert.NoError(t, p.onchainFailure(pendingErr))
+		p := &Processor{ledger: ledger.NewMemory(), onchain: []onchainFailures{fakeOnchain{}}}
+		assert.NoError(t, p.onchainFailure(context.Background(), pendingErr))
 	})
 
 	t.Run("an EVM hash is not a Solana signature", func(t *testing.T) {
-		p := &Processor{pending: newPendingStore(), onchain: []onchainFailures{fakeOnchain{}}}
+		p := &Processor{ledger: ledger.NewMemory(), onchain: []onchainFailures{fakeOnchain{}}}
 		evm := x402sdk.NewSettleError(x402sdk.ErrSettlementPending, "payer", "eip155:1", "0xdead", "")
-		assert.NoError(t, p.onchainFailure(evm))
+		assert.NoError(t, p.onchainFailure(context.Background(), evm))
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"math/big"
 	"slices"
@@ -414,4 +415,25 @@ func reordered(t *testing.T, doc []byte) []byte {
 	b.WriteString(" }")
 	require.NotEqual(t, string(doc), b.String())
 	return b.Bytes()
+}
+
+// brokenLedger cannot be read, as a durable store can fail.
+type brokenLedger struct{ testLedger }
+
+func (*brokenLedger) Outcome(context.Context, string) (payment.Outcome, bool, error) {
+	return payment.Outcome{}, false, errors.New("ledger unreachable")
+}
+
+// Not knowing whether the payment already settled is no verdict: guessing
+// "nothing recorded" could broadcast it a second time.
+func Test_SettlePayment_UnreadableLedgerDoesNotSettle(t *testing.T) {
+	deps := newServiceDeps(gomock.NewController(t)) // the processor expects no Settle
+	svc := newService(deps)
+	svc.settlements = newSettlementLog(&brokenLedger{})
+
+	_, err := svc.SettlePayment(context.Background(), evmRequest(t, "1000"))
+
+	require.ErrorContains(t, err, "ledger unreachable")
+	var failed *payment.SettlementError
+	assert.NotErrorAs(t, err, &failed, "a system error, not a verdict on the payment")
 }

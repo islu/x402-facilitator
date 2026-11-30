@@ -106,7 +106,7 @@ func Test_NewService_LabelsSupportedKinds(t *testing.T) {
 	deps := newServiceDeps(ctrl)
 	deps.processor.EXPECT().Supported(gomock.Any()).Return(testSupported)
 
-	s := NewService(deps.processor, deps.limiter, deps.metrics, deps.policy, deps.logger)
+	s := NewService(deps.processor, deps.limiter, deps.metrics, deps.policy, newTestLedger(), deps.logger)
 
 	assert.Equal(t, testNetwork, s.labels.network.label(testNetwork))
 	assert.Equal(t, testScheme, s.labels.scheme.label(testScheme))

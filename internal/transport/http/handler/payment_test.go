@@ -19,6 +19,7 @@ import (
 	apppayment "github.com/islu/x402-facilitator/internal/app/payment"
 	"github.com/islu/x402-facilitator/internal/domain/payment"
 	"github.com/islu/x402-facilitator/internal/domain/ratelimit"
+	"github.com/islu/x402-facilitator/internal/infra/ledger"
 	infraratelimit "github.com/islu/x402-facilitator/internal/infra/ratelimit"
 	"github.com/islu/x402-facilitator/internal/infra/telemetry"
 	mocks "github.com/islu/x402-facilitator/internal/mocks/domain"
@@ -67,7 +68,7 @@ func newTestServer(ctrl *gomock.Controller, clients ratelimit.Limiter) testServe
 	processor.EXPECT().Supported(gomock.Any()).Return(payment.Supported{
 		Kinds: []payment.Kind{{Version: 2, Scheme: "exact", Network: testNetwork}},
 	})
-	service := apppayment.NewService(processor, infraratelimit.New(0, time.Minute), registry, payment.Policy{}, logger)
+	service := apppayment.NewService(processor, infraratelimit.New(0, time.Minute), registry, payment.Policy{}, ledger.NewMemory(), logger)
 	h := NewHandler(service, registry, Timeouts{Verify: time.Second, Settle: time.Second})
 
 	gin.SetMode(gin.TestMode)

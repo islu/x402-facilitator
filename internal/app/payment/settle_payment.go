@@ -19,7 +19,7 @@ import (
 // the same transaction (see settlementLog.finish).
 func (s *Service) SettlePayment(ctx context.Context, req payment.Request) (payment.SettleResult, error) {
 	key := settlementKey(req)
-	entry, leader := s.settlements.begin(key)
+	entry, leader := s.settlements.begin(ctx, key)
 	if !leader {
 		s.logger.InfoContext(ctx, "duplicate settlement joined the recorded attempt")
 		return entry.wait(ctx)
@@ -42,7 +42,13 @@ func (s *Service) SettlePayment(ctx context.Context, req payment.Request) (payme
 	// came after a broadcast, the retry's transaction reverts on the used
 	// on-chain nonce and no hash reaches the caller for the aborted one.
 	result, err := payment.SettleResult{}, errSettlementAborted
-	defer func() { s.settlements.finish(key, entry, result, err) }()
+	defer func() {
+		// Recorded even past the settle deadline: the outcome is what a retry needs.
+		if recordErr := s.settlements.finish(context.WithoutCancel(ctx), key, entry, result, err); recordErr != nil {
+			s.logger.ErrorContext(ctx, "settlement outcome not recorded: a retry will be verified afresh",
+				"error", telemetry.LogError(recordErr))
+		}
+	}()
 	result, err = s.settle(settleCtx, req)
 	return result, err
 }

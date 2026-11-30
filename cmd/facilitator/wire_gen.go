@@ -15,6 +15,7 @@ import (
 	"github.com/islu/x402-facilitator/internal/infra"
 	"github.com/islu/x402-facilitator/internal/infra/chain/evm"
 	"github.com/islu/x402-facilitator/internal/infra/chain/svm"
+	"github.com/islu/x402-facilitator/internal/infra/ledger"
 	"github.com/islu/x402-facilitator/internal/infra/logger"
 	"github.com/islu/x402-facilitator/internal/infra/telemetry"
 	"github.com/islu/x402-facilitator/internal/infra/x402"
@@ -37,12 +38,13 @@ func initializeApp(ctx context.Context, cfg *config.Config) (*App, func(), error
 		cleanup()
 		return nil, nil, err
 	}
+	memory := ledger.NewMemory()
 	slogLogger := logger.ProvideLogger(cfg)
-	processor := x402.NewProcessor(cfg, signers, svmSigners, slogLogger)
+	processor := x402.NewProcessor(cfg, signers, svmSigners, memory, slogLogger)
 	limiter := infra.ProvideRateLimiter(cfg)
 	registry := telemetry.New()
 	policy := app.ProvidePaymentPolicy(cfg)
-	service := payment.NewService(processor, limiter, registry, policy, slogLogger)
+	service := payment.NewService(processor, limiter, registry, policy, memory, slogLogger)
 	timeouts := http.ProvideTimeouts(cfg)
 	handlerHandler := handler.NewHandler(service, registry, timeouts)
 	clientLimiter := infra.ProvideClientLimiter(cfg)

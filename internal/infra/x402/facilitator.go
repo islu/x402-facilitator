@@ -40,7 +40,7 @@ type sdkFacilitator interface {
 // Processor implements payment.Processor on top of the x402 SDK.
 type Processor struct {
 	facilitator sdkFacilitator
-	pending     *pendingStore
+	ledger      payment.Ledger
 	// caip2 maps each registered v1 alias to its CAIP-2 network.
 	caip2 map[string]string
 	// onchain reports a Solana transaction confirmation saw fail on-chain.
@@ -64,13 +64,14 @@ func NewProcessor(
 	cfg *config.Config,
 	evmSigners evm.Signers,
 	svmSigners svm.Signers,
+	ledger payment.Ledger,
 	logger *slog.Logger,
 ) *Processor {
 	facilitator := x402sdk.Newx402Facilitator()
 	// One store for every scheme that takes one: a retry of a pending
 	// settlement waits on the transaction already broadcast instead of sending
 	// another. The v1 schemes keep no pending state in this SDK version.
-	pending := newPendingStore()
+	pending := pendingStore{ledger: ledger}
 
 	for _, network := range cfg.EVMNetworks {
 		signer, ok := evmSigners[network.Network]
@@ -147,7 +148,7 @@ func NewProcessor(
 			caip2[n.V1Alias] = n.Network
 		}
 	}
-	return &Processor{facilitator: facilitator, pending: pending, caip2: caip2, onchain: onchain}
+	return &Processor{facilitator: facilitator, ledger: ledger, caip2: caip2, onchain: onchain}
 }
 
 // Verify checks a payment signature against its requirements.
@@ -169,7 +170,7 @@ func (p *Processor) Verify(ctx context.Context, req payment.Request) (payment.Ve
 func (p *Processor) Settle(ctx context.Context, req payment.Request) (payment.SettleResult, error) {
 	result, err := p.facilitator.Settle(ctx, req.Payload, req.Requirements)
 	if err != nil {
-		if failed := p.onchainFailure(err); failed != nil {
+		if failed := p.onchainFailure(ctx, err); failed != nil {
 			return payment.SettleResult{}, failed
 		}
 		return payment.SettleResult{}, translateSettleError(err, reconcilable(req))
@@ -195,7 +196,7 @@ func (p *Processor) Settle(ctx context.Context, req payment.Request) (payment.Se
 // the resource server to wait for a payment that will never arrive. The payer
 // was not charged. The pending entry is dropped and the failure reported with
 // its signature, which the settlement log then replays to retries.
-func (p *Processor) onchainFailure(err error) error {
+func (p *Processor) onchainFailure(ctx context.Context, err error) error {
 	var settleErr *x402sdk.SettleError
 	if !errors.As(err, &settleErr) || settleErr.ErrorReason != x402sdk.ErrSettlementPending {
 		return nil
@@ -206,7 +207,7 @@ func (p *Processor) onchainFailure(err error) error {
 	}
 	for _, signer := range p.onchain {
 		if msg, ok := signer.TakeOnchainFailure(signature); ok {
-			p.pending.forgetTransaction(settleErr.Transaction)
+			_ = p.ledger.ForgetPendingTransaction(ctx, settleErr.Transaction) // at worst a retry waits on it again
 			return payment.NewSettlementError(exactsvm.ErrTransactionFailed, "",
 				settleErr.Payer, string(settleErr.Network), settleErr.Transaction).WithDetail(msg)
 		}

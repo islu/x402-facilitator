@@ -1,12 +1,14 @@
 package payment
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"maps"
 	"math/big"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -59,7 +61,7 @@ func newService(deps serviceDeps) *Service {
 		metrics:     deps.metrics,
 		policy:      deps.policy,
 		logger:      deps.logger,
-		settlements: newSettlementLog(),
+		settlements: newSettlementLog(newTestLedger()),
 		labels:      newKindLabels(testSupported),
 	}
 }
@@ -96,6 +98,37 @@ func evmRequest(t *testing.T, amount string) payment.Request {
 	}
 
 	return payment.Request{Payload: payload, Requirements: requirements}
+}
+
+// testLedger is a Ledger without retention, for the settlement log's tests.
+// The real one, with its retention, is infra/ledger's.
+type testLedger struct {
+	mu       sync.Mutex
+	outcomes map[string]payment.Outcome
+}
+
+func newTestLedger() *testLedger { return &testLedger{outcomes: map[string]payment.Outcome{}} }
+
+func (l *testLedger) Outcome(_ context.Context, key string) (payment.Outcome, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	o, ok := l.outcomes[key]
+	return o, ok, nil
+}
+
+func (l *testLedger) RecordOutcome(_ context.Context, key string, o payment.Outcome) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.outcomes[key] = o
+	return nil
+}
+
+// The pending records belong to the mechanism, which these tests mock.
+func (*testLedger) Pending(context.Context, string) (string, bool, error) { return "", false, nil }
+func (*testLedger) RecordPending(context.Context, string, string) error   { return nil }
+func (*testLedger) ForgetPending(context.Context, string) error           { return nil }
+func (*testLedger) ForgetPendingTransaction(context.Context, string) error {
+	return nil
 }
 
 // describe stands in for Processor.Describe on the documents these tests

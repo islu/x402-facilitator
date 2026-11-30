@@ -2,91 +2,30 @@ package x402
 
 import (
 	"context"
-	"sync"
-	"time"
 
 	x402sdk "github.com/x402-foundation/x402/go/v2"
+
+	"github.com/islu/x402-facilitator/internal/domain/payment"
 )
 
-// pendingRetention is how long a broadcast-but-unconfirmed settlement stays
-// reconcilable. A retry within it waits on the original transaction; a retry
-// after it is verified afresh, which for a payment that landed in the meantime
-// answers "authorization already used" — a charged payer told they did not
-// pay. The SDK's default store keeps entries for five minutes, shorter than a
-// resource server's retry policy can be; an hour covers any sane one. Entries
-// exist only while a settlement is pending, so the map stays small.
-const pendingRetention = time.Hour
-
-// pendingStore is the PendingSettlementStore the payment schemes share: the
-// SDK's in-memory store with a retention this service chooses.
-//
-// ponytail: in-process memory, like the app's settlement log. A retry routed to
-// another replica, or arriving after a restart, is verified afresh. Back it
-// with the durable shared store planned for the settlement ledger when running
-// more than one replica.
+// pendingStore presents the settlement ledger's pending broadcasts as the
+// SDK's PendingSettlementStore, so a scheme's retry of a pending settlement
+// waits on the transaction already broadcast — and keeps it for as long as the
+// ledger does, not the SDK default's five minutes.
 type pendingStore struct {
-	mu      sync.Mutex
-	entries map[string]pendingEntry
-	now     func() time.Time
+	ledger payment.Ledger
 }
 
-type pendingEntry struct {
-	txHash   string
-	storedAt time.Time
+var _ x402sdk.PendingSettlementStore = pendingStore{}
+
+func (s pendingStore) Get(ctx context.Context, key string) (string, bool, error) {
+	return s.ledger.Pending(ctx, key)
 }
 
-var _ x402sdk.PendingSettlementStore = (*pendingStore)(nil)
-
-func newPendingStore() *pendingStore {
-	return &pendingStore{entries: map[string]pendingEntry{}, now: time.Now}
+func (s pendingStore) Set(ctx context.Context, key, txHash string) error {
+	return s.ledger.RecordPending(ctx, key, txHash)
 }
 
-// Get returns the broadcast hash stored for key, if it has not expired.
-func (s *pendingStore) Get(_ context.Context, key string) (string, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.pruneLocked()
-	entry, ok := s.entries[key]
-	return entry.txHash, ok, nil
-}
-
-// Set records that key's payment broadcast txHash, unconfirmed.
-func (s *pendingStore) Set(_ context.Context, key, txHash string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.entries[key] = pendingEntry{txHash: txHash, storedAt: s.now()}
-	return nil
-}
-
-// Delete forgets key, once its transaction is confirmed or terminally failed.
-func (s *pendingStore) Delete(_ context.Context, key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	delete(s.entries, key)
-	return nil
-}
-
-// forgetTransaction drops every entry waiting on txHash, for a transaction
-// known to have failed for good.
-func (s *pendingStore) forgetTransaction(txHash string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for key, entry := range s.entries {
-		if entry.txHash == txHash {
-			delete(s.entries, key)
-		}
-	}
-}
-
-func (s *pendingStore) pruneLocked() {
-	cutoff := s.now().Add(-pendingRetention)
-	for key, entry := range s.entries {
-		if entry.storedAt.Before(cutoff) {
-			delete(s.entries, key)
-		}
-	}
+func (s pendingStore) Delete(ctx context.Context, key string) error {
+	return s.ledger.ForgetPending(ctx, key)
 }

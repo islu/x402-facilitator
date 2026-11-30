@@ -45,6 +45,7 @@ func NewService(
 	limiter ratelimit.Limiter,
 	metrics telemetry.Recorder,
 	policy payment.Policy,
+	ledger payment.Ledger,
 	logger *slog.Logger,
 ) *Service {
 	describeMetrics(metrics)
@@ -54,7 +55,7 @@ func NewService(
 		metrics:     metrics,
 		policy:      policy,
 		logger:      logger.With("service", "payment"),
-		settlements: newSettlementLog(),
+		settlements: newSettlementLog(ledger),
 		// Kinds are registered when the processor is built, before this runs,
 		// and do not change while the process lives.
 		labels: newKindLabels(processor.Supported(context.Background())),

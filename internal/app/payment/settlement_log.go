@@ -7,15 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
-	"time"
 
 	"github.com/islu/x402-facilitator/internal/domain/payment"
 )
-
-// settlementRetention is how long a broadcast settlement's outcome is replayed
-// to retries. It only has to outlast a resource server's retry loop.
-const settlementRetention = 10 * time.Minute
 
 // settlementLog makes /settle idempotent per payment.
 //
@@ -25,27 +21,27 @@ const settlementRetention = 10 * time.Minute
 // "nonce already used" — telling the resource server a charged payer did not
 // pay.
 //
-// ponytail: in-process memory. Retries routed to another replica, or arriving
-// after a restart, are not deduplicated; the on-chain nonce still prevents a
-// double charge. Back this with a durable shared store (the planned settlement
-// ledger) when running more than one replica.
+// It joins a retry to the attempt still running for the same payment, and
+// answers one that comes after from the outcome recorded in the ledger. The
+// in-flight attempts live here because joining them is a matter of this
+// process; what is remembered after lives in the ledger, whose retention and
+// reach (one process, or a store shared by replicas) is the ledger's choice.
 type settlementLog struct {
-	mu        sync.Mutex
-	entries   map[string]*settlementEntry
-	lastPrune time.Time
+	mu       sync.Mutex
+	inFlight map[string]*settlementEntry
+	ledger   payment.Ledger
 }
 
 // settlementEntry is one payment's settlement: in flight until done closes,
 // then its outcome.
 type settlementEntry struct {
-	done     chan struct{}
-	result   payment.SettleResult
-	err      error
-	finished time.Time
+	done   chan struct{}
+	result payment.SettleResult
+	err    error
 }
 
-func newSettlementLog() *settlementLog {
-	return &settlementLog{entries: map[string]*settlementEntry{}}
+func newSettlementLog(ledger payment.Ledger) *settlementLog {
+	return &settlementLog{inFlight: map[string]*settlementEntry{}, ledger: ledger}
 }
 
 // settlementKey identifies a settlement by its signed payload and the
@@ -86,24 +82,37 @@ func canonicalJSON(doc []byte) []byte {
 }
 
 // begin returns the entry for key and whether the caller is the one that must
-// run the settlement. Any other caller waits on the returned entry.
-func (l *settlementLog) begin(key string) (*settlementEntry, bool) {
+// run the settlement. Any other caller waits on the returned entry, which is
+// already finished when the ledger holds the payment's outcome.
+//
+// The in-flight check and the ledger lookup happen under one lock, and finish
+// records the outcome before it drops the in-flight entry under the same
+// lock: a retry sees either the attempt or its outcome, never neither, so it
+// cannot become a second leader for a payment that just settled.
+func (l *settlementLog) begin(ctx context.Context, key string) (*settlementEntry, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	now := time.Now()
-	if now.Sub(l.lastPrune) >= time.Minute {
-		l.pruneLocked(now)
+	if entry, ok := l.inFlight[key]; ok {
+		return entry, false
 	}
-	if entry, ok := l.entries[key]; ok {
+	outcome, recorded, err := l.ledger.Outcome(ctx, key)
+	if err != nil || recorded {
+		// A ledger that cannot be read gives no verdict: answering as if
+		// nothing were recorded could broadcast the payment a second time.
+		entry := &settlementEntry{done: make(chan struct{}), result: outcome.Result, err: outcome.Err()}
+		if err != nil {
+			entry.err = fmt.Errorf("read settlement ledger: %w", err)
+		}
+		close(entry.done)
 		return entry, false
 	}
 	entry := &settlementEntry{done: make(chan struct{})}
-	l.entries[key] = entry
+	l.inFlight[key] = entry
 	return entry, true
 }
 
-// finish records the outcome and releases waiters.
+// finish releases waiters and records the outcome, if it is one to keep.
 //
 // Only outcomes that must not be repeated are kept: a success, or a failure
 // after a transaction was broadcast. Anything else — a policy refusal, an RPC
@@ -113,20 +122,29 @@ func (l *settlementLog) begin(key string) (*settlementEntry, bool) {
 // can pick it up again) is forgotten too, though it carries a hash: replaying
 // it would tell a payer charged by a late confirmation that the payment never
 // settled. Its retry goes to the mechanism, which waits on the broadcast
-// transaction instead of sending another, so the retry sees the original hash,
-// settled or still pending. A pending failure the mechanism cannot reconcile
-// is kept and replayed: a retry would broadcast a second transaction.
-func (l *settlementLog) finish(key string, entry *settlementEntry, result payment.SettleResult, err error) {
+// transaction — kept in the ledger's pending records — instead of sending
+// another, so the retry sees the original hash, settled or still pending. A
+// pending failure the mechanism cannot reconcile is kept and replayed: a retry
+// would broadcast a second transaction.
+//
+// The error is the ledger's, when it could not record: the waiters already
+// have their answer, but a later retry will not find it.
+func (l *settlementLog) finish(ctx context.Context, key string, entry *settlementEntry, result payment.SettleResult, err error) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	entry.result, entry.err, entry.finished = result, err, time.Now()
+	entry.result, entry.err = result, err
 	close(entry.done)
+	defer delete(l.inFlight, key)
 
 	var failed *payment.SettlementError
-	final := errors.As(err, &failed) && failed.Transaction != "" && !failed.Reconcilable
-	if err != nil && !final {
-		delete(l.entries, key)
+	switch {
+	case err == nil:
+		return l.ledger.RecordOutcome(ctx, key, payment.Outcome{Result: result})
+	case errors.As(err, &failed) && failed.Transaction != "" && !failed.Reconcilable:
+		return l.ledger.RecordOutcome(ctx, key, payment.Outcome{Failure: failed})
+	default:
+		return nil
 	}
 }
 
@@ -137,19 +155,5 @@ func (e *settlementEntry) wait(ctx context.Context) (payment.SettleResult, error
 		return e.result, e.err
 	case <-ctx.Done():
 		return payment.SettleResult{}, ctx.Err()
-	}
-}
-
-// pruneLocked drops finished entries past retention. Callers must hold l.mu.
-func (l *settlementLog) pruneLocked(now time.Time) {
-	l.lastPrune = now
-	for key, entry := range l.entries {
-		select {
-		case <-entry.done:
-			if now.Sub(entry.finished) > settlementRetention {
-				delete(l.entries, key)
-			}
-		default: // still in flight
-		}
 	}
 }
