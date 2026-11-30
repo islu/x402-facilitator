@@ -67,9 +67,10 @@ func settlementKey(req payment.Request) string {
 // so field order and formatting do not change the key. A document that is not
 // a single JSON value is used as is.
 //
-// Sorting is only sound because the HTTP layer refuses documents that repeat a
-// member name case-insensitively (checkMemberNames in transport/http/handler):
-// the SDK resolves such a repeat by order, which sorting would erase.
+// Sorting is only sound because payment.NewRequest, which every entry point
+// builds its Request with, refuses documents that repeat a member name
+// case-insensitively: the SDK resolves such a repeat by order, which sorting
+// would erase.
 func canonicalJSON(doc []byte) []byte {
 	dec := json.NewDecoder(bytes.NewReader(doc))
 	dec.UseNumber()
