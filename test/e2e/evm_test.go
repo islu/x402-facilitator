@@ -386,6 +386,10 @@ func TestEVMBroadcastChecksUnanswered(t *testing.T) {
 	settled := f.settle(body)
 	require.Equal(t, 1, node.lost(), "the send's reply was lost")
 	require.True(t, settled.Success, settled.ErrorReason)
+	// The answer names the transaction that was mined: the wallet's only one.
+	receipt, err := s.chain.eth.TransactionReceipt(context.Background(), common.HexToHash(settled.Transaction))
+	require.NoError(t, err, "the reported hash is not on chain")
+	assert.Equal(t, gethtypes.ReceiptStatusSuccessful, receipt.Status)
 	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator), "gas paid once")
 	assert.Equal(t, int64(10000), s.chain.balance(s.token, s.payTo))
 	assert.Equal(t, true, s.chain.tokenCall(s.token, "authorizationState", s.buyer, authorizationNonce(t, body)))
@@ -408,6 +412,10 @@ func TestEVMBroadcastCheckFindsTheNonceUsed(t *testing.T) {
 	settled := f.settle(body)
 	require.Equal(t, 1, node.lost(), "the send's reply was lost")
 	require.True(t, settled.Success, settled.ErrorReason)
+	// The answer names the transaction that was mined: the wallet's only one.
+	receipt, err := s.chain.eth.TransactionReceipt(context.Background(), common.HexToHash(settled.Transaction))
+	require.NoError(t, err, "the reported hash is not on chain")
+	assert.Equal(t, gethtypes.ReceiptStatusSuccessful, receipt.Status)
 	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator), "gas paid once")
 	assert.Equal(t, int64(10000), s.chain.balance(s.token, s.payTo))
 	assert.Equal(t, true, s.chain.tokenCall(s.token, "authorizationState", s.buyer, authorizationNonce(t, body)))
