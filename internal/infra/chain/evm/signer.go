@@ -22,14 +22,14 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/math"
 	gethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/params"
-	"github.com/ethereum/go-ethereum/signer/core/apitypes"
+	"github.com/ethereum/go-ethereum/rpc"
 	evmmech "github.com/x402-foundation/x402/go/v2/mechanisms/evm"
 
+	"github.com/islu/x402-facilitator/internal/config"
 	"github.com/islu/x402-facilitator/internal/domain/wallet"
 )
 
@@ -86,6 +86,9 @@ type Signer struct {
 	nonceMu    sync.Mutex
 	nextNonce  uint64
 	nonceValid bool
+	// reserved holds nonces handed out and not yet broadcast. The node's
+	// pending nonce does not count them, so a resync must skip them.
+	reserved map[uint64]bool
 
 	// pending holds broadcast transactions until their receipt wait ends, so
 	// one that never confirms can be replaced at the same nonce.
@@ -124,18 +127,16 @@ func New(ctx context.Context, network string, cfg Config) (*Signer, error) {
 	}
 
 	return &Signer{
-		cfg:     cfg,
-		key:     key,
-		address: crypto.PubkeyToAddress(key.PublicKey),
-		client:  client,
-		chainID: chainID,
-		network: network,
-		pending: map[common.Hash]*gethtypes.Transaction{},
+		cfg:      cfg,
+		key:      key,
+		address:  crypto.PubkeyToAddress(key.PublicKey),
+		client:   client,
+		chainID:  chainID,
+		network:  network,
+		pending:  map[common.Hash]*gethtypes.Transaction{},
+		reserved: map[uint64]bool{},
 	}, nil
 }
-
-// Network returns the CAIP-2 network this signer settles on.
-func (s *Signer) Network() string { return s.network }
 
 // Address returns the settlement wallet address.
 func (s *Signer) Address() string { return s.address.Hex() }
@@ -161,77 +162,15 @@ func (s *Signer) VerifyTypedData(
 	message map[string]any,
 	signature []byte,
 ) (bool, error) {
-	if len(signature) != 65 {
-		return false, fmt.Errorf("invalid signature length: %d", len(signature))
-	}
-
-	typedData := apitypes.TypedData{
-		Types:       apitypes.Types{},
-		PrimaryType: primaryType,
-		Domain: apitypes.TypedDataDomain{
-			Name:              domain.Name,
-			Version:           domain.Version,
-			ChainId:           (*math.HexOrDecimal256)(domain.ChainID),
-			VerifyingContract: domain.VerifyingContract,
-		},
-		Message: message,
-	}
-	for name, fields := range types {
-		converted := make([]apitypes.Type, len(fields))
-		for i, field := range fields {
-			converted[i] = apitypes.Type{Name: field.Name, Type: field.Type}
-		}
-		typedData.Types[name] = converted
-	}
-
-	// Declare only the domain fields that are actually populated.
-	// apitypes.TypedDataDomain.Map() drops empty values; naming a dropped field
-	// in the type list makes HashStruct fail (Permit2's version-less domain is
-	// the canonical case). This mirrors viem's getTypesForEIP712Domain.
-	if _, ok := typedData.Types["EIP712Domain"]; !ok {
-		fields := make([]apitypes.Type, 0, 4)
-		if typedData.Domain.Name != "" {
-			fields = append(fields, apitypes.Type{Name: "name", Type: "string"})
-		}
-		if typedData.Domain.Version != "" {
-			fields = append(fields, apitypes.Type{Name: "version", Type: "string"})
-		}
-		if typedData.Domain.ChainId != nil {
-			fields = append(fields, apitypes.Type{Name: "chainId", Type: "uint256"})
-		}
-		if typedData.Domain.VerifyingContract != "" {
-			fields = append(fields, apitypes.Type{Name: "verifyingContract", Type: "address"})
-		}
-		typedData.Types["EIP712Domain"] = fields
-	}
-
-	structHash, err := typedData.HashStruct(typedData.PrimaryType, typedData.Message)
+	// The SDK's own EIP-712 hashing (which declares only the populated domain
+	// fields, as Permit2's version-less domain needs) and EOA recovery (which
+	// accepts the wallet's 27/28 recovery id and refuses a signature that is
+	// not 65 bytes).
+	digest, err := evmmech.HashTypedData(domain, types, primaryType, message)
 	if err != nil {
-		return false, fmt.Errorf("hash message: %w", err)
+		return false, fmt.Errorf("hash typed data: %w", err)
 	}
-	domainSeparator, err := typedData.HashStruct("EIP712Domain", typedData.Domain.Map())
-	if err != nil {
-		return false, fmt.Errorf("hash domain: %w", err)
-	}
-
-	preimage := append([]byte{0x19, 0x01}, domainSeparator...)
-	preimage = append(preimage, structHash...)
-	digest := crypto.Keccak256(preimage)
-
-	// go-ethereum expects the recovery id in [0,1]; wallets send [27,28].
-	normalized := make([]byte, 65)
-	copy(normalized, signature)
-	if normalized[64] >= 27 {
-		normalized[64] -= 27
-	}
-
-	pubKey, err := crypto.SigToPub(digest, normalized)
-	if err != nil {
-		return false, fmt.Errorf("recover signer: %w", err)
-	}
-
-	recovered := crypto.PubkeyToAddress(*pubKey)
-	return bytes.Equal(recovered.Bytes(), common.HexToAddress(address).Bytes()), nil
+	return evmmech.VerifyEOASignature(digest, signature, common.HexToAddress(address))
 }
 
 // ReadContract performs an eth_call and returns the first output value.
@@ -315,35 +254,105 @@ func (s *Signer) SendTransaction(ctx context.Context, to string, data []byte) (s
 		return "", err
 	}
 
-	tx := gethtypes.NewTx(&gethtypes.DynamicFeeTx{
-		ChainID:   s.chainID,
-		Nonce:     nonce,
-		To:        &toAddress,
-		Value:     big.NewInt(0),
-		Gas:       gasLimit,
-		GasTipCap: tip,
-		GasFeeCap: feeCap,
-		Data:      data,
-	})
-
-	signed, err := gethtypes.SignTx(tx, gethtypes.LatestSignerForChainID(s.chainID), s.key)
+	signed, err := s.signTx(nonce, toAddress, gasLimit, tip, feeCap, data)
 	if err != nil {
-		s.invalidateNonce()
+		s.releaseNonce(nonce, true)
 		return "", fmt.Errorf("sign transaction: %w", err)
 	}
 
-	if err := s.client.SendTransaction(ctx, signed); err != nil {
+	if err := s.broadcast(ctx, signed); err != nil {
 		// The reserved nonce was never consumed on-chain (or was consumed by
 		// someone else); resync from the node on the next send.
-		s.invalidateNonce()
+		s.releaseNonce(nonce, true)
 		return "", fmt.Errorf("broadcast transaction: %w", err)
 	}
+	s.releaseNonce(nonce, false)
 
 	s.pendingMu.Lock()
 	s.pending[signed.Hash()] = signed
 	s.pendingMu.Unlock()
 
 	return signed.Hash().Hex(), nil
+}
+
+// broadcastChecks bounds how often broadcast asks the node about a send that
+// came back with an error.
+const broadcastChecks = 3
+
+// broadcast sends signed and reports an error only when the node refused it.
+//
+// An error from eth_sendRawTransaction is not proof the transaction was
+// refused: a timeout or a dropped connection can follow the node accepting it.
+// Reporting such a send as failed returns no hash, so the settlement looks
+// never broadcast and a retry sends a second transaction for the same
+// authorization — it reverts, the wallet pays gas twice, and the retry tells a
+// charged payer the payment failed. So a failed send is checked: the same
+// signed bytes are offered again (same hash and nonce, so the node can at most
+// already know them) and looked up by hash. Either one succeeding means the
+// transaction is out, and the caller gets its hash.
+//
+// Only the node answering the offer with an error (a JSON-RPC error such as
+// insufficient funds) refuses the transaction. Checks that get no answer
+// at all — the node unreachable, ctx spent — prove nothing, so the send counts
+// as out: the receipt wait finds it, or giveUp cancels its nonce and answers
+// whichever way that goes.
+//
+// Retry: a retry of a payment whose send counted as out replays the recorded
+// outcome, or reconciles against this hash; it never broadcasts again. Hash on
+// failure: none, because the node refused the transaction, so a retry starts
+// over.
+func (s *Signer) broadcast(ctx context.Context, signed *gethtypes.Transaction) error {
+	sendErr := s.client.SendTransaction(ctx, signed)
+	if sendErr == nil {
+		return nil
+	}
+	lastErr := sendErr
+	for check := range broadcastChecks {
+		if check > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(s.cfg.ReceiptPollInterval):
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if _, _, err := s.client.TransactionByHash(ctx, signed.Hash()); err == nil {
+			lastErr = nil
+			break
+		}
+		// A reoffer refused for its nonce, when the first send was not, may be
+		// refused because the first send was mined meanwhile (and a lagging
+		// index missed it by hash): that too counts as out.
+		lastErr = s.client.SendTransaction(ctx, signed)
+		if lastErr == nil || isAlreadyKnown(lastErr) || isNonceTooLow(lastErr) && !isNonceTooLow(sendErr) {
+			lastErr = nil
+			break
+		}
+	}
+	var refused rpc.Error
+	if lastErr != nil && errors.As(lastErr, &refused) {
+		return sendErr
+	}
+	slog.WarnContext(ctx, "broadcast reported an error; the node holds the transaction or did not answer",
+		"network", s.network, "tx", signed.Hash().Hex(), "error", sendErr, "last_check_error", lastErr)
+	return nil
+}
+
+// isNonceTooLow reports a node refusing a transaction whose nonce is already
+// used on-chain.
+func isNonceTooLow(err error) bool {
+	return strings.Contains(strings.ToLower(err.Error()), "nonce too low")
+}
+
+// isAlreadyKnown reports a node refusing a transaction because it already
+// holds it. Nodes phrase it differently (geth: "already known", others:
+// "known transaction", "already imported").
+func isAlreadyKnown(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "already known") ||
+		strings.Contains(msg, "known transaction") ||
+		strings.Contains(msg, "already imported")
 }
 
 // WaitForTransactionReceipt polls until the transaction is mined, the deadline
@@ -406,10 +415,10 @@ func mechReceipt(r *gethtypes.Receipt) *evmmech.TransactionReceipt {
 }
 
 // outcomeBudget bounds giveUp's cancellation and its wait for an outcome. The
-// receipt wait before it ends by the settle deadline, and the HTTP server's
-// WriteTimeout leaves 30s past SETTLE_TIMEOUT and the body read, so the answer
-// still goes out.
-const outcomeBudget = 30 * time.Second
+// receipt wait before it ends by the settle deadline; the HTTP server's
+// WriteTimeout and the shutdown drain are sized from the same constant, so the
+// answer still goes out.
+const outcomeBudget = config.SettleOutcomeBudget
 
 // giveUp ends a receipt wait that ran out of time, with an answer that is true
 // whichever way the payment goes.
@@ -458,6 +467,13 @@ func (s *Signer) giveUp(ctx context.Context, hash common.Hash, cause, lastRPCErr
 	receipt, _ := s.pollReceipt(outcomeCtx, watch...)
 	switch {
 	case receipt == nil:
+		// reserveNonce only ever moves the local nonce up. If the node dropped
+		// this transaction (mempool eviction), every later nonce sits behind a
+		// gap that nothing fills, and each settlement after it would time out
+		// here too. Resync, so the next send takes the node's pending nonce and
+		// fills the gap; a transaction still in the mempool is counted in that
+		// nonce, so it is not reused.
+		s.invalidateNonce()
 		if cErr == nil {
 			err = fmt.Errorf("%w; cancellation %s sent, neither mined within %s", err, replacement.Hex(), outcomeBudget)
 		}
@@ -486,21 +502,15 @@ func (s *Signer) cancel(ctx context.Context, stuck *gethtypes.Transaction) (comm
 	if err != nil {
 		return common.Hash{}, err
 	}
+	// No overCap here: feesPerGas already kept the market under the cap, and
+	// the replacement has to outbid the stuck transaction, whose fee cap may
+	// sit exactly at the maximum (dynamicFees trims to it). So a cancellation
+	// can pay up to 25% over MAX_GAS_PRICE_GWEI, for a plain 21000-gas transfer;
+	// refusing it would leave the nonce blocking every later settlement.
 	tip, feeCap = replacementFees(stuck, tip, feeCap)
-	if s.cfg.MaxFeePerGasWei != nil && feeCap.Cmp(s.cfg.MaxFeePerGasWei) > 0 {
-		return common.Hash{}, fmt.Errorf("%w: replacement needs %s wei", ErrGasPriceTooHigh, feeCap)
-	}
 
-	tx := gethtypes.NewTx(&gethtypes.DynamicFeeTx{
-		ChainID:   s.chainID,
-		Nonce:     stuck.Nonce(),
-		To:        &s.address,
-		Value:     big.NewInt(0),
-		Gas:       params.TxGas, // a plain transfer to self
-		GasTipCap: tip,
-		GasFeeCap: feeCap,
-	})
-	signed, err := gethtypes.SignTx(tx, gethtypes.LatestSignerForChainID(s.chainID), s.key)
+	// A plain zero-value transfer to self.
+	signed, err := s.signTx(stuck.Nonce(), s.address, params.TxGas, tip, feeCap, nil)
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("sign replacement: %w", err)
 	}
@@ -508,6 +518,28 @@ func (s *Signer) cancel(ctx context.Context, stuck *gethtypes.Transaction) (comm
 		return common.Hash{}, fmt.Errorf("broadcast replacement: %w", err)
 	}
 	return signed.Hash(), nil
+}
+
+// signTx signs a zero-value EIP-1559 transaction from the settlement wallet.
+func (s *Signer) signTx(nonce uint64, to common.Address, gas uint64, tip, feeCap *big.Int, data []byte) (*gethtypes.Transaction, error) {
+	return gethtypes.SignTx(gethtypes.NewTx(&gethtypes.DynamicFeeTx{
+		ChainID:   s.chainID,
+		Nonce:     nonce,
+		To:        &to,
+		Value:     big.NewInt(0),
+		Gas:       gas,
+		GasTipCap: tip,
+		GasFeeCap: feeCap,
+		Data:      data,
+	}), gethtypes.LatestSignerForChainID(s.chainID), s.key)
+}
+
+// overCap refuses a fee per gas above maxFee (nil is uncapped).
+func overCap(fee, maxFee *big.Int) error {
+	if maxFee != nil && fee.Cmp(maxFee) > 0 {
+		return fmt.Errorf("%w: %s wei > %s wei", ErrGasPriceTooHigh, fee, maxFee)
+	}
+	return nil
 }
 
 // replacementFees prices a same-nonce replacement. Nodes refuse one unless
@@ -557,8 +589,7 @@ func (s *Signer) GetBalance(ctx context.Context, address, tokenAddress string) (
 		return balance, nil
 	}
 
-	const erc20BalanceOfABI = `[{"constant":true,"inputs":[{"name":"account","type":"address"}],"name":"balanceOf","outputs":[{"name":"","type":"uint256"}],"type":"function"}]`
-	result, err := s.ReadContract(ctx, tokenAddress, []byte(erc20BalanceOfABI), "balanceOf", common.HexToAddress(address))
+	result, err := s.ReadContract(ctx, tokenAddress, evmmech.ERC20BalanceOfABI, "balanceOf", common.HexToAddress(address))
 	if err != nil {
 		return nil, err
 	}
@@ -602,19 +633,35 @@ func (s *Signer) feesPerGas(ctx context.Context) (tip, feeCap *big.Int, err erro
 		if err != nil {
 			return nil, nil, fmt.Errorf("suggest gas tip: %w", err)
 		}
-		// Room for two base-fee increases (each block can rise 12.5%) so the
-		// transaction stays includable through a short fee spike.
-		feeCap = new(big.Int).Add(tip, new(big.Int).Mul(head.BaseFee, big.NewInt(2)))
-	} else {
-		gasPrice, priceErr := s.client.SuggestGasPrice(ctx)
-		if priceErr != nil {
-			return nil, nil, fmt.Errorf("suggest gas price: %w", priceErr)
-		}
-		tip, feeCap = gasPrice, gasPrice
+		return dynamicFees(tip, head.BaseFee, s.cfg.MaxFeePerGasWei)
 	}
 
-	if s.cfg.MaxFeePerGasWei != nil && feeCap.Cmp(s.cfg.MaxFeePerGasWei) > 0 {
-		return nil, nil, fmt.Errorf("%w: %s wei > %s wei", ErrGasPriceTooHigh, feeCap, s.cfg.MaxFeePerGasWei)
+	gasPrice, priceErr := s.client.SuggestGasPrice(ctx)
+	if priceErr != nil {
+		return nil, nil, fmt.Errorf("suggest gas price: %w", priceErr)
+	}
+	if err := overCap(gasPrice, s.cfg.MaxFeePerGasWei); err != nil {
+		return nil, nil, err
+	}
+	return gasPrice, gasPrice, nil
+}
+
+// dynamicFees prices an EIP-1559 transaction from the suggested tip and the
+// latest base fee, under maxFee (nil is uncapped).
+//
+// The fee cap leaves room for two base-fee increases (each block can rise
+// 12.5%) so the transaction stays includable through a short fee spike. That
+// headroom is a bound, not the price: the transaction pays base fee + tip. So
+// maxFee refuses only a market whose current price is above it, and otherwise
+// trims the headroom to fit — comparing the padded cap instead would refuse
+// every base fee above about half the configured maximum.
+func dynamicFees(tip, baseFee, maxFee *big.Int) (*big.Int, *big.Int, error) {
+	feeCap := new(big.Int).Add(tip, new(big.Int).Mul(baseFee, big.NewInt(2)))
+	if maxFee != nil && feeCap.Cmp(maxFee) > 0 {
+		if err := overCap(new(big.Int).Add(baseFee, tip), maxFee); err != nil {
+			return nil, nil, err
+		}
+		feeCap = new(big.Int).Set(maxFee)
 	}
 	if tip.Cmp(feeCap) > 0 {
 		tip = feeCap
@@ -652,9 +699,25 @@ func (s *Signer) reserveNonce(ctx context.Context) (uint64, error) {
 		s.nonceValid = true
 	}
 
+	for s.reserved[s.nextNonce] {
+		s.nextNonce++
+	}
+
 	nonce := s.nextNonce
 	s.nextNonce++
+	s.reserved[nonce] = true
 	return nonce, nil
+}
+
+// releaseNonce ends a reservation once its transaction was broadcast or
+// abandoned; resync forces the next reservation to resync with the node.
+func (s *Signer) releaseNonce(nonce uint64, resync bool) {
+	s.nonceMu.Lock()
+	defer s.nonceMu.Unlock()
+	delete(s.reserved, nonce)
+	if resync {
+		s.nonceValid = false
+	}
 }
 
 // invalidateNonce forces the next reservation to resync with the node.

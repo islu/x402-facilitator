@@ -41,6 +41,20 @@ func (m *MockProcessor) EXPECT() *MockProcessorMockRecorder {
 	return m.recorder
 }
 
+// Describe mocks base method.
+func (m *MockProcessor) Describe(req payment.Request) payment.Metadata {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Describe", req)
+	ret0, _ := ret[0].(payment.Metadata)
+	return ret0
+}
+
+// Describe indicates an expected call of Describe.
+func (mr *MockProcessorMockRecorder) Describe(req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Describe", reflect.TypeOf((*MockProcessor)(nil).Describe), req)
+}
+
 // Settle mocks base method.
 func (m *MockProcessor) Settle(ctx context.Context, req payment.Request) (payment.SettleResult, error) {
 	m.ctrl.T.Helper()

@@ -11,27 +11,13 @@ import (
 )
 
 // ProvidePaymentPolicy narrows the process config down to the limits the
-// payment use cases enforce.
-//
-// Each allowed asset is also keyed under its network's V1 alias: v1 payments
-// name the network "base-sepolia", not "eip155:84532", and must meet the same
-// policy.
+// payment use cases enforce, keyed by CAIP-2 network. A v1 payment that names
+// its network by the legacy alias meets the same entry: Processor.Describe
+// reports it under its CAIP-2 network.
 func ProvidePaymentPolicy(cfg *config.Config) payment.Policy {
-	aliases := map[string]string{}
-	for _, n := range cfg.EVMNetworks {
-		aliases[n.Network] = n.V1Alias
-	}
-	for _, n := range cfg.SVMNetworks {
-		aliases[n.Network] = n.V1Alias
-	}
-
 	policy := payment.Policy{Assets: map[string]payment.AssetLimit{}}
 	for _, a := range cfg.AllowedAssets {
-		limit := payment.AssetLimit{Min: a.Min, Max: a.Max}
-		policy.Assets[payment.AssetKey(a.Network, a.Asset)] = limit
-		if alias := aliases[a.Network]; alias != "" {
-			policy.Assets[payment.AssetKey(alias, a.Asset)] = limit
-		}
+		policy.Assets[payment.AssetKey(a.Network, a.Asset)] = payment.AssetLimit{Min: a.Min, Max: a.Max}
 	}
 	return policy
 }

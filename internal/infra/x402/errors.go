@@ -29,16 +29,23 @@ func translateVerifyError(err error) error {
 
 // translateSettleError converts an SDK settlement failure into the domain
 // error, preserving the transaction hash when one was broadcast.
-func translateSettleError(err error) error {
+//
+// A settlement_pending failure is marked reconcilable when the scheme that
+// produced it keeps the broadcast hash for a retry (canReconcile), so the app
+// lets that retry through to the mechanism; otherwise the app must replay it.
+func translateSettleError(err error, canReconcile bool) error {
 	var settleErr *x402sdk.SettleError
 	if !errors.As(err, &settleErr) {
 		return err
 	}
-	return payment.NewSettlementError(
+	failed := payment.NewSettlementError(
 		settleErr.ErrorReason,
 		"",
 		settleErr.Payer,
 		string(settleErr.Network),
 		settleErr.Transaction,
 	).WithDetail(settleErr.ErrorMessage)
+	failed.Reconcilable = canReconcile && settleErr.Transaction != "" &&
+		settleErr.ErrorReason == x402sdk.ErrSettlementPending
+	return failed
 }

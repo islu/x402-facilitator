@@ -42,6 +42,12 @@ func (e *VerificationError) WithDetail(detail string) *VerificationError {
 // when settlement got as far as broadcasting, so a caller can look up a
 // transaction that was sent but then failed.
 //
+// Reconcilable marks a failure that is not a verdict: the transaction was
+// broadcast but not confirmed in time, so it may still land, and the
+// mechanism will answer a retry of the same payment by waiting on that
+// transaction rather than broadcasting another. Only the processor knows
+// which payments it can reconcile.
+//
 // Message is sent to the caller; detail is for the log only (see WithDetail).
 type SettlementError struct {
 	Reason      string
@@ -49,7 +55,9 @@ type SettlementError struct {
 	Payer       string
 	Network     string
 	Transaction string
-	detail      string
+	// Reconcilable: see the type comment.
+	Reconcilable bool
+	detail       string
 }
 
 func (e *SettlementError) Error() string { return describe(e.Reason, e.Message, e.detail) }

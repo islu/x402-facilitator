@@ -8,7 +8,10 @@
 package payment
 
 import (
+	"cmp"
+	"context"
 	"log/slog"
+	"math/big"
 
 	"github.com/islu/x402-facilitator/internal/domain/payment"
 	"github.com/islu/x402-facilitator/internal/domain/ratelimit"
@@ -34,6 +37,7 @@ type Service struct {
 	policy      payment.Policy
 	logger      *slog.Logger
 	settlements *settlementLog
+	labels      kindLabels
 }
 
 func NewService(
@@ -41,6 +45,7 @@ func NewService(
 	limiter ratelimit.Limiter,
 	metrics telemetry.Recorder,
 	policy payment.Policy,
+	ledger payment.Ledger,
 	logger *slog.Logger,
 ) *Service {
 	describeMetrics(metrics)
@@ -50,7 +55,10 @@ func NewService(
 		metrics:     metrics,
 		policy:      policy,
 		logger:      logger.With("service", "payment"),
-		settlements: newSettlementLog(),
+		settlements: newSettlementLog(ledger),
+		// Kinds are registered when the processor is built, before this runs,
+		// and do not change while the process lives.
+		labels: newKindLabels(processor.Supported(context.Background())),
 	}
 }
 
@@ -64,6 +72,13 @@ func NewService(
 // A payer the payload does not identify (Solana carries an opaque transaction)
 // is not limited: bucketing every anonymous request together would let one
 // caller exhaust the quota for all of them.
+//
+// ponytail: check (Exceeded) and record (recordPayer) are not atomic, so
+// requests for one payer that arrive together all pass the check before any is
+// counted — a burst can exceed the quota by its own size. What it costs is RPC
+// calls, never a double charge or gas, and a burst from one address is bounded
+// by the per-IP limit first. Make Limiter reserve a slot and release it on
+// failure if the payer quota ever becomes billing-grade.
 func (s *Service) rateLimited(operation string, meta payment.Metadata) bool {
 	if meta.Payer == "" || !s.limiter.Exceeded(meta.Payer) {
 		return false
@@ -83,10 +98,48 @@ func (s *Service) recordPayer(meta payment.Metadata) {
 // reasonLabel keeps unknown failure reasons out of the metric label space,
 // which would otherwise grow without bound.
 func reasonLabel(reason string) string {
-	if reason == "" {
-		return "unknown"
+	return cmp.Or(reason, "unknown")
+}
+
+// logAmount renders an amount for the log. It is digits only, but as long as
+// the caller made it.
+func logAmount(amount *big.Int) string {
+	if amount == nil {
+		return ""
 	}
-	return reason
+	return telemetry.LogValue(amount.String())
+}
+
+// otherLabel stands in for a network or scheme the facilitator does not
+// support.
+const otherLabel = "other"
+
+// kindLabels bounds the network and scheme metric labels to the kinds the
+// processor supports. Both come from the request body, so passing them through
+// would let any caller mint a new time series per request.
+type kindLabels struct {
+	network labelSet
+	scheme  labelSet
+}
+
+func newKindLabels(supported payment.Supported) kindLabels {
+	labels := kindLabels{network: labelSet{}, scheme: labelSet{}}
+	for _, kind := range supported.Kinds {
+		labels.network[kind.Network] = true
+		labels.scheme[kind.Scheme] = true
+	}
+	return labels
+}
+
+// labelSet is the values one label may carry.
+type labelSet map[string]bool
+
+// label returns value if the set holds it, otherLabel if not.
+func (s labelSet) label(value string) string {
+	if s[value] {
+		return value
+	}
+	return otherLabel
 }
 
 func describeMetrics(metrics telemetry.Recorder) {

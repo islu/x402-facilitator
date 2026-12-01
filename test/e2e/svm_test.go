@@ -3,9 +3,15 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +25,7 @@ import (
 	x402sdk "github.com/x402-foundation/x402/go/v2"
 	"github.com/x402-foundation/x402/go/v2/mechanisms/svm"
 	svmclient "github.com/x402-foundation/x402/go/v2/mechanisms/svm/exact/client"
+	exactsvm "github.com/x402-foundation/x402/go/v2/mechanisms/svm/exact/facilitator"
 	svmsigners "github.com/x402-foundation/x402/go/v2/signers/svm"
 	"github.com/x402-foundation/x402/go/v2/types"
 )
@@ -31,6 +38,8 @@ import (
 // token, and a seller with a token account. otherMint is not allowed.
 type svmSetup struct {
 	validator *validator
+	authority solana.PrivateKey // mints, and pays fees for test transactions
+	buyerKey  solana.PrivateKey
 	mint      solana.PublicKey
 	otherMint solana.PublicKey
 	feePayer  solana.PublicKey
@@ -40,6 +49,14 @@ type svmSetup struct {
 }
 
 func newSVMSetup(t *testing.T) (*svmSetup, *facilitator) {
+	t.Helper()
+	s, env := prepareSVM(t)
+	return s, startFacilitator(t, env...)
+}
+
+// prepareSVM sets up the validator and returns the facilitator environment for
+// it, for tests that change how the facilitator reaches the chain.
+func prepareSVM(t *testing.T) (*svmSetup, []string) {
 	t.Helper()
 	v := startValidator(t)
 	authority := v.newAccount()
@@ -57,6 +74,8 @@ func newSVMSetup(t *testing.T) (*svmSetup, *facilitator) {
 
 	s := &svmSetup{
 		validator: v,
+		authority: authority,
+		buyerKey:  buyer,
 		mint:      mint,
 		otherMint: otherMint,
 		feePayer:  feePayer.PublicKey(),
@@ -66,11 +85,11 @@ func newSVMSetup(t *testing.T) (*svmSetup, *facilitator) {
 	s.pay = func(amount string) []byte {
 		return v.pay(t, buyer, s.requirements(mint, amount))
 	}
-	return s, startFacilitator(t,
-		"SVM_RPC_URLS="+v.network+"="+v.url,
-		"SVM_PRIVATE_KEY="+feePayer.String(),
-		"ALLOWED_ASSETS="+v.network+"/"+mint.String()+"=1000:10000000",
-	)
+	return s, []string{
+		"SVM_RPC_URLS=" + v.network + "=" + v.url,
+		"SVM_PRIVATE_KEY=" + feePayer.String(),
+		"ALLOWED_ASSETS=" + v.network + "/" + mint.String() + "=1000:10000000",
+	}
 }
 
 func (s *svmSetup) requirements(mint solana.PublicKey, amount string) types.PaymentRequirements {
@@ -86,6 +105,7 @@ func (s *svmSetup) requirements(mint solana.PublicKey, amount string) types.Paym
 }
 
 func TestSVMSettle(t *testing.T) {
+	t.Parallel()
 	s, f := newSVMSetup(t)
 	v := s.validator
 	body := s.pay("10000")
@@ -110,6 +130,7 @@ func TestSVMSettle(t *testing.T) {
 }
 
 func TestSVMPolicyRejectsWithoutFees(t *testing.T) {
+	t.Parallel()
 	s, f := newSVMSetup(t)
 	v := s.validator
 
@@ -129,6 +150,90 @@ func TestSVMPolicyRejectsWithoutFees(t *testing.T) {
 	assert.Equal(t, before, v.signatureCount(s.feePayer), "no transaction sent")
 }
 
+// A transaction that passed simulation can still fail when it executes — the
+// buyer spent the tokens in between. That failure is final: the payer was not
+// charged and nothing will land later, so the caller must hear it as such, not
+// as settlement_pending, which tells a resource server to wait.
+func TestSVMOnchainFailureIsFinal(t *testing.T) {
+	t.Parallel()
+	s, env := prepareSVM(t)
+	v := s.validator
+	node := newHeldSend(t, v.url)
+	f := startFacilitator(t, append(env, "SVM_RPC_URLS="+v.network+"="+node.URL)...)
+	body := s.pay("10000")
+	before := v.signatureCount(s.feePayer)
+
+	answer := f.settleAsync(body)
+	select {
+	case <-node.held: // verified and simulated, about to be sent
+	case <-time.After(time.Minute):
+		t.Fatal("the facilitator never sent the transaction")
+	}
+	// The buyer moves every token away before the payment executes.
+	sink := solana.NewWallet().PublicKey()
+	v.createTokenAccount(s.authority, sink, s.mint)
+	v.send(s.authority, []solana.PrivateKey{s.buyerKey}, token.NewTransferInstruction(
+		1_000_000, tokenAccount(t, s.buyer, s.mint), tokenAccount(t, sink, s.mint), s.buyer, nil).Build())
+	node.let()
+
+	settled := answer()
+	require.False(t, settled.Success)
+	assert.Equal(t, exactsvm.ErrTransactionFailed, settled.ErrorReason, "a final failure, not settlement_pending")
+	require.NotEmpty(t, settled.Transaction, "the failed transaction is reported")
+	assert.Equal(t, uint64(0), v.tokenBalance(s.payTo, s.mint), "nothing was paid")
+	assert.Equal(t, before+1, v.signatureCount(s.feePayer), "the failed transaction cost one fee")
+
+	// A retry replays the failure; it neither waits on the dead transaction nor sends again.
+	assert.Equal(t, settled, f.settle(body))
+	assert.Equal(t, before+1, v.signatureCount(s.feePayer))
+}
+
+// heldSend forwards JSON-RPC to a validator but holds the first
+// sendTransaction until the test releases it, so the test can change chain
+// state between the facilitator's simulation and the transaction's execution.
+type heldSend struct {
+	*httptest.Server
+	held     chan struct{}
+	release  chan struct{}
+	hold     sync.Once
+	released sync.Once
+}
+
+// let releases the held send; safe to call more than once.
+func (p *heldSend) let() { p.released.Do(func() { close(p.release) }) }
+
+func newHeldSend(t *testing.T, upstream string) *heldSend {
+	t.Helper()
+	p := &heldSend{held: make(chan struct{}), release: make(chan struct{})}
+	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var call struct {
+			Method string `json:"method"`
+		}
+		if json.Unmarshal(body, &call) == nil && call.Method == "sendTransaction" {
+			p.hold.Do(func() {
+				close(p.held)
+				<-p.release
+			})
+		}
+		resp, err := http.Post(upstream, "application/json", bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(p.Close)
+	t.Cleanup(p.let) // runs first: a held request would block Close
+	return p
+}
+
 // ── Validator ────────────────────────────────────────────────────────────────
 
 // validator is one solana-test-validator with a fresh ledger. Its genesis hash
@@ -140,8 +245,15 @@ type validator struct {
 	rpc     *rpc.Client
 }
 
+// validatorMu runs one validator at a time: besides the ports passed below, a
+// validator binds the port after its RPC port and a dynamic range that two
+// instances would contend for. The SVM tests still run alongside the EVM ones.
+var validatorMu sync.Mutex
+
 func startValidator(t *testing.T) *validator {
 	t.Helper()
+	validatorMu.Lock()
+	t.Cleanup(validatorMu.Unlock) // registered first, so it runs after the kill below
 	rpcPort := freePort(t)
 	cmd := exec.Command("solana-test-validator",
 		"--ledger", t.TempDir(),

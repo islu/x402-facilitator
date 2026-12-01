@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/islu/x402-facilitator/internal/config"
-	"github.com/islu/x402-facilitator/internal/domain/wallet"
 )
 
 // Signers is every configured EVM settlement wallet, keyed by CAIP-2 network.
@@ -41,13 +40,4 @@ func ProvideSigners(ctx context.Context, cfg *config.Config) (Signers, func(), e
 	}
 
 	return signers, cleanup, nil
-}
-
-// Wallets exposes the signers as balance readers for the wallet use cases.
-func (s Signers) Wallets() wallet.Registry {
-	registry := make(wallet.Registry, len(s))
-	for network, signer := range s {
-		registry[network] = signer
-	}
-	return registry
 }

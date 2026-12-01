@@ -2,7 +2,8 @@ package wallet
 
 import (
 	"context"
-	"sort"
+	"maps"
+	"slices"
 
 	"github.com/islu/x402-facilitator/internal/domain/telemetry"
 	"github.com/islu/x402-facilitator/internal/domain/wallet"
@@ -48,10 +49,5 @@ func (s *Service) CheckBalances(ctx context.Context) []wallet.Balance {
 
 // sortedNetworks keeps log and scrape order stable across runs.
 func sortedNetworks(registry wallet.Registry) []string {
-	networks := make([]string, 0, len(registry))
-	for network := range registry {
-		networks = append(networks, network)
-	}
-	sort.Strings(networks)
-	return networks
+	return slices.Sorted(maps.Keys(registry))
 }

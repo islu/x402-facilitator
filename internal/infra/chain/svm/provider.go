@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/islu/x402-facilitator/internal/config"
-	"github.com/islu/x402-facilitator/internal/domain/wallet"
 )
 
 // Signers is every configured Solana settlement wallet, keyed by CAIP-2 network.
@@ -21,8 +20,9 @@ func ProvideSigners(ctx context.Context, cfg *config.Config) (Signers, error) {
 
 	for _, network := range cfg.SVMNetworks {
 		signer, err := New(ctx, network.Network, Config{
-			PrivateKey: network.PrivateKey,
-			RPCURL:     network.RPCURL,
+			PrivateKey:     network.PrivateKey,
+			RPCURL:         network.RPCURL,
+			ConfirmTimeout: cfg.ReceiptTimeout,
 		})
 		if err != nil {
 			return nil, err
@@ -31,13 +31,4 @@ func ProvideSigners(ctx context.Context, cfg *config.Config) (Signers, error) {
 	}
 
 	return signers, nil
-}
-
-// Wallets exposes the signers as balance readers for the wallet use cases.
-func (s Signers) Wallets() wallet.Registry {
-	registry := make(wallet.Registry, len(s))
-	for network, signer := range s {
-		registry[network] = signer
-	}
-	return registry
 }

@@ -4,7 +4,6 @@
 package infra
 
 import (
-	"maps"
 	"time"
 
 	"github.com/google/wire"
@@ -16,6 +15,7 @@ import (
 	"github.com/islu/x402-facilitator/internal/domain/wallet"
 	"github.com/islu/x402-facilitator/internal/infra/chain/evm"
 	"github.com/islu/x402-facilitator/internal/infra/chain/svm"
+	"github.com/islu/x402-facilitator/internal/infra/ledger"
 	"github.com/islu/x402-facilitator/internal/infra/logger"
 	"github.com/islu/x402-facilitator/internal/infra/ratelimit"
 	"github.com/islu/x402-facilitator/internal/infra/telemetry"
@@ -28,6 +28,10 @@ var ProviderInfraSet = wire.NewSet(
 	evm.ProvideSigners,
 	svm.ProvideSigners,
 	ProvideWalletRegistry,
+
+	// settlement ledger: outcomes replayed to retries, pending broadcasts
+	ledger.NewMemory,
+	wire.Bind(new(domainpayment.Ledger), new(*ledger.Memory)),
 
 	// x402 protocol: scheme registration and the payment processor port
 	x402.NewProcessor,
@@ -61,7 +65,11 @@ func ProvideClientLimiter(cfg *config.Config) domainratelimit.ClientLimiter {
 // registry the wallet use cases read balances from.
 func ProvideWalletRegistry(evmSigners evm.Signers, svmSigners svm.Signers) wallet.Registry {
 	registry := wallet.Registry{}
-	maps.Copy(registry, evmSigners.Wallets())
-	maps.Copy(registry, svmSigners.Wallets())
+	for network, signer := range evmSigners {
+		registry[network] = signer
+	}
+	for network, signer := range svmSigners {
+		registry[network] = signer
+	}
 	return registry
 }

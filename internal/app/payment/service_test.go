@@ -1,11 +1,14 @@
 package payment
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"maps"
+	"math/big"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +28,12 @@ const (
 	testAsset   = "0x036cbd53842c5426634e7929541ec2318f3dcf7e"
 )
 
+// testSupported is the processor's registration in these tests: the kind
+// evmRequest pays with.
+var testSupported = payment.Supported{Kinds: []payment.Kind{
+	{Version: 2, Scheme: testScheme, Network: testNetwork},
+}}
+
 type serviceDeps struct {
 	processor *mocks.MockProcessor
 	limiter   ratelimit.Limiter
@@ -34,8 +43,10 @@ type serviceDeps struct {
 }
 
 func newServiceDeps(ctrl *gomock.Controller) serviceDeps {
+	processor := mocks.NewMockProcessor(ctrl)
+	processor.EXPECT().Describe(gomock.Any()).DoAndReturn(describe).AnyTimes()
 	return serviceDeps{
-		processor: mocks.NewMockProcessor(ctrl),
+		processor: processor,
 		limiter:   disabledLimiter{},
 		metrics:   discardRecorder{},
 		policy:    payment.Policy{},
@@ -50,7 +61,8 @@ func newService(deps serviceDeps) *Service {
 		metrics:     deps.metrics,
 		policy:      deps.policy,
 		logger:      deps.logger,
-		settlements: newSettlementLog(),
+		settlements: newSettlementLog(newTestLedger()),
+		labels:      newKindLabels(testSupported),
 	}
 }
 
@@ -88,6 +100,65 @@ func evmRequest(t *testing.T, amount string) payment.Request {
 	return payment.Request{Payload: payload, Requirements: requirements}
 }
 
+// testLedger is a Ledger without retention, for the settlement log's tests.
+// The real one, with its retention, is infra/ledger's.
+type testLedger struct {
+	mu       sync.Mutex
+	outcomes map[string]payment.Outcome
+}
+
+func newTestLedger() *testLedger { return &testLedger{outcomes: map[string]payment.Outcome{}} }
+
+func (l *testLedger) Outcome(_ context.Context, key string) (payment.Outcome, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	o, ok := l.outcomes[key]
+	return o, ok, nil
+}
+
+func (l *testLedger) RecordOutcome(_ context.Context, key string, o payment.Outcome) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.outcomes[key] = o
+	return nil
+}
+
+// The pending records belong to the mechanism, which these tests mock.
+func (*testLedger) Pending(context.Context, string) (string, bool, error) { return "", false, nil }
+func (*testLedger) RecordPending(context.Context, string, string) error   { return nil }
+func (*testLedger) ForgetPending(context.Context, string) error           { return nil }
+func (*testLedger) ForgetPendingTransaction(context.Context, string) error {
+	return nil
+}
+
+// describe stands in for Processor.Describe on the documents these tests
+// build: the requirements' kind, asset and amount, and the EIP-3009 payer. The
+// real decoding is infra/x402's, tested there.
+func describe(req payment.Request) payment.Metadata {
+	var requirements struct {
+		Scheme, Network, Asset, Amount string
+	}
+	var payload struct {
+		X402Version int `json:"x402Version"`
+		Payload     struct {
+			Authorization struct {
+				From string `json:"from"`
+			} `json:"authorization"`
+		} `json:"payload"`
+	}
+	_ = json.Unmarshal(req.Requirements, &requirements)
+	_ = json.Unmarshal(req.Payload, &payload)
+	meta := payment.Metadata{
+		Version: payload.X402Version,
+		Scheme:  requirements.Scheme,
+		Network: requirements.Network,
+		Asset:   payment.NormalizeAddress(requirements.Asset),
+		Payer:   payment.NormalizeAddress(payload.Payload.Authorization.From),
+	}
+	meta.Amount, _ = new(big.Int).SetString(requirements.Amount, 10)
+	return meta
+}
+
 // disabledLimiter is the default: tests that care about rate limiting install
 // countingLimiter instead.
 type disabledLimiter struct{}
@@ -95,14 +166,12 @@ type disabledLimiter struct{}
 func (disabledLimiter) Allow(string) bool    { return true }
 func (disabledLimiter) Exceeded(string) bool { return false }
 
-// countingLimiter allows the first n recorded calls and records the keys it saw.
+// countingLimiter allows the first n recorded calls.
 type countingLimiter struct {
 	remaining int
-	keys      []string
 }
 
-func (l *countingLimiter) Allow(key string) bool {
-	l.keys = append(l.keys, key)
+func (l *countingLimiter) Allow(string) bool {
 	if l.remaining <= 0 {
 		return false
 	}

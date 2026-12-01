@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"sync"
 	"time"
 
 	solana "github.com/gagliardetto/solana-go"
@@ -31,10 +32,10 @@ type Config struct {
 	PrivateKey string
 	// RPCURL overrides the network default endpoint. Empty uses the default.
 	RPCURL string
-	// ConfirmAttempts and ConfirmDelay bound how long settlement waits for
-	// confirmation. Zero values fall back to the SDK defaults.
-	ConfirmAttempts int
-	ConfirmDelay    time.Duration
+	// ConfirmTimeout bounds how long settlement waits for confirmation, the
+	// Solana counterpart of the EVM receipt timeout. Zero uses
+	// svmmech.MaxConfirmAttempts × ConfirmRetryDelay.
+	ConfirmTimeout time.Duration
 }
 
 // Signer implements svmmech.FacilitatorSvmSigner for a single Solana network.
@@ -46,6 +47,13 @@ type Signer struct {
 	key     solana.PrivateKey
 	client  *rpc.Client
 	network string
+
+	// failed holds transactions confirmation saw fail on-chain, until the
+	// processor reads them (TakeOnchainFailure). The SDK's exact scheme
+	// reports any confirmation error as settlement_pending, so this is how a
+	// failure that is final reaches the caller as one.
+	failedMu sync.Mutex
+	failed   map[solana.Signature]string
 }
 
 var _ svmmech.FacilitatorSvmSigner = (*Signer)(nil)
@@ -70,11 +78,8 @@ func New(ctx context.Context, network string, cfg Config) (*Signer, error) {
 		}
 		rpcURL = networkConfig.RPCURL
 	}
-	if cfg.ConfirmAttempts <= 0 {
-		cfg.ConfirmAttempts = svmmech.MaxConfirmAttempts
-	}
-	if cfg.ConfirmDelay <= 0 {
-		cfg.ConfirmDelay = svmmech.ConfirmRetryDelay
+	if cfg.ConfirmTimeout <= 0 {
+		cfg.ConfirmTimeout = svmmech.MaxConfirmAttempts * svmmech.ConfirmRetryDelay
 	}
 
 	client := rpc.New(rpcURL)
@@ -91,6 +96,7 @@ func New(ctx context.Context, network string, cfg Config) (*Signer, error) {
 		key:     key,
 		client:  client,
 		network: network,
+		failed:  map[solana.Signature]string{},
 	}, nil
 }
 
@@ -105,9 +111,6 @@ func checkGenesis(network, genesis string) error {
 	return nil
 }
 
-// Network returns the CAIP-2 network this signer settles on.
-func (s *Signer) Network() string { return s.network }
-
 // Address returns the fee payer address in base58 form.
 func (s *Signer) Address() string { return s.key.PublicKey().String() }
 
@@ -118,29 +121,24 @@ func (s *Signer) GetAddresses(context.Context, string) []solana.PublicKey {
 
 // SignTransaction adds the facilitator's fee-payer signature in place.
 func (s *Signer) SignTransaction(_ context.Context, tx *solana.Transaction, feePayer solana.PublicKey, _ string) error {
-	if !feePayer.Equals(s.key.PublicKey()) {
-		return fmt.Errorf("no signer for fee payer %s (have %s)", feePayer, s.key.PublicKey())
+	own := s.key.PublicKey()
+	if !feePayer.Equals(own) {
+		return fmt.Errorf("no signer for fee payer %s (have %s)", feePayer, own)
 	}
-
-	message, err := tx.Message.MarshalBinary()
-	if err != nil {
-		return fmt.Errorf("marshal message: %w", err)
+	// PartialSign writes only the slots of keys the getter knows, leaving the
+	// client's signatures in place; it would skip ours silently if the message
+	// did not list the fee payer as a signer.
+	if !tx.Message.IsSigner(own) {
+		return fmt.Errorf("fee payer %s is not a signer of the transaction", own)
 	}
-	signature, err := s.key.Sign(message)
-	if err != nil {
-		return fmt.Errorf("sign message: %w", err)
+	if _, err := tx.PartialSign(func(key solana.PublicKey) *solana.PrivateKey {
+		if key.Equals(own) {
+			return &s.key
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("sign transaction: %w", err)
 	}
-
-	index, err := tx.GetAccountIndex(s.key.PublicKey())
-	if err != nil {
-		return fmt.Errorf("locate signer account: %w", err)
-	}
-	if len(tx.Signatures) <= int(index) {
-		grown := make([]solana.Signature, index+1)
-		copy(grown, tx.Signatures)
-		tx.Signatures = grown
-	}
-	tx.Signatures[index] = signature
 	return nil
 }
 
@@ -175,32 +173,60 @@ func (s *Signer) SendTransaction(ctx context.Context, tx *solana.Transaction, _ 
 }
 
 // ConfirmTransaction polls until the transaction reaches the configured
-// commitment level, fails on-chain, or the attempt budget is exhausted.
+// commitment level, fails on-chain, or ConfirmTimeout passes. It polls on the
+// SDK's schedule: quickly at first, since most transactions confirm within a
+// few slots, then once a second.
+//
+// An on-chain failure is final — the payer was not charged, and waiting
+// longer changes nothing — so it is returned as the SDK's
+// TransactionOnchainFailureError and remembered for TakeOnchainFailure. Any
+// other error means the transaction may still land.
 func (s *Signer) ConfirmTransaction(ctx context.Context, signature solana.Signature, _ string) error {
-	for range s.cfg.ConfirmAttempts {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.ConfirmTimeout)
+	defer cancel()
 
+	for attempt := 0; ; attempt++ {
 		statuses, err := s.client.GetSignatureStatuses(ctx, true, signature)
-		if err == nil && statuses != nil && len(statuses.Value) > 0 && statuses.Value[0] != nil {
-			status := statuses.Value[0]
-			if status.Err != nil {
-				return fmt.Errorf("transaction %s failed on-chain: %v", signature, status.Err)
+		// A processed block can still be skipped, its outcome with it, so
+		// neither success nor failure counts below confirmed.
+		if err == nil && statuses != nil && len(statuses.Value) > 0 && statuses.Value[0] != nil &&
+			(statuses.Value[0].ConfirmationStatus == rpc.ConfirmationStatusConfirmed ||
+				statuses.Value[0].ConfirmationStatus == rpc.ConfirmationStatusFinalized) {
+			if status := statuses.Value[0]; status.Err != nil {
+				msg := fmt.Sprintf("transaction %s failed on-chain: %v", signature, status.Err)
+				s.recordFailure(signature, msg)
+				return &svmmech.TransactionOnchainFailureError{Message: msg}
 			}
-			if status.ConfirmationStatus == rpc.ConfirmationStatusConfirmed ||
-				status.ConfirmationStatus == rpc.ConfirmationStatusFinalized {
-				return nil
-			}
+			return nil
 		}
 
+		delay := svmmech.ConfirmRetryDelay
+		if attempt < svmmech.ConfirmInitialAttempts {
+			delay = svmmech.ConfirmInitialRetryDelay
+		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(s.cfg.ConfirmDelay):
+			return fmt.Errorf("transaction %s not confirmed within %s: %w", signature, s.cfg.ConfirmTimeout, ctx.Err())
+		case <-time.After(delay):
 		}
 	}
-	return fmt.Errorf("transaction %s not confirmed after %d attempts", signature, s.cfg.ConfirmAttempts)
+}
+
+func (s *Signer) recordFailure(signature solana.Signature, msg string) {
+	s.failedMu.Lock()
+	defer s.failedMu.Unlock()
+	s.failed[signature] = msg
+}
+
+// TakeOnchainFailure reports whether confirmation saw signature fail on-chain,
+// and forgets it. Entries exist only between a failed confirmation and the
+// processor reading it, so the map stays small.
+func (s *Signer) TakeOnchainFailure(signature solana.Signature) (string, bool) {
+	s.failedMu.Lock()
+	defer s.failedMu.Unlock()
+	msg, ok := s.failed[signature]
+	delete(s.failed, signature)
+	return msg, ok
 }
 
 // Balance returns the fee payer's SOL balance, implementing

@@ -32,8 +32,9 @@ following the structure in the SDK's [FACILITATOR.md](https://github.com/x402-fo
 | Capability | Where |
 | --- | --- |
 | Payment use cases: verify, settle, list supported, with rate limit + value ceiling | [internal/app/payment/](internal/app/payment/) |
-| Payment domain: documents, results, policy, the processor port | [internal/domain/payment/](internal/domain/payment/) |
-| x402 SDK adapter: scheme registration, error translation | [internal/infra/x402/](internal/infra/x402/) |
+| Payment domain: requests, results, policy, the processor and ledger ports | [internal/domain/payment/](internal/domain/payment/) |
+| x402 SDK adapter: scheme registration, metadata decoding, error translation | [internal/infra/x402/](internal/infra/x402/) |
+| Settlement ledger: outcomes replayed to retries, pending broadcasts | [internal/infra/ledger/](internal/infra/ledger/) |
 | EVM signer: EIP-712 recovery, EIP-1559 fees, nonce serialization, receipt polling | [internal/infra/chain/evm/signer.go](internal/infra/chain/evm/signer.go) |
 | Solana signer: co-sign, simulate, send, confirm | [internal/infra/chain/svm/signer.go](internal/infra/chain/svm/signer.go) |
 | `/verify`, `/settle`, `/supported` + `/healthz`, `/readyz`; `/metrics` on a separate admin port | [internal/transport/http/](internal/transport/http/) |
@@ -119,6 +120,7 @@ Everything is environment-driven; a `.env` file is loaded if present. See
 | `MAX_GAS_PRICE_GWEI` | uncapped | Refuse to broadcast above this fee |
 | `EIP6492_ALLOWED_FACTORIES` | empty (deny) | Smart-wallet factories allowed during settlement |
 | `VERIFY_TIMEOUT` / `SETTLE_TIMEOUT` | `30s` / `90s` | Per-request budgets |
+| `SHUTDOWN_TIMEOUT` | `SETTLE_TIMEOUT` + 30s | Drain for in-flight settlements on SIGTERM. Shorter logs a warning; keep the orchestrator's grace period (`terminationGracePeriodSeconds`) above it |
 
 Networks are [CAIP-2](https://github.com/ChainAgnostic/CAIPs/blob/main/CAIPs/caip-2.md)
 identifiers (`eip155:8453`, `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`). Configuration
@@ -208,7 +210,7 @@ provider sets in `internal/{app,infra}/provider.go`, injector in
 | --- | --- |
 | Add a network | an entry in `EVM_RPC_URLS` — no code |
 | Add a payment scheme | register it in [`infra/x402.NewProcessor`](internal/infra/x402/facilitator.go) |
-| Persist settlements | replace the in-memory [`settlementLog`](internal/app/payment/settlement_log.go), which already sees every settlement's key, hash and outcome |
+| Persist settlements | a durable implementation of [`payment.Ledger`](internal/domain/payment/ledger.go) beside the in-memory one in [infra/ledger](internal/infra/ledger/memory.go); it already receives every settlement's key, hash and outcome |
 | Add a policy (fraud rules, allowlists) | a check in the use case, or a method on [`payment.Policy`](internal/domain/payment/policy.go) |
 | Swap metric storage or the rate limiter | a new adapter under `internal/infra` — the ports do not move |
 | Add auth | middleware in [transport/http](internal/transport/http/router.go); the endpoints are unauthenticated by design, since a facilitator normally serves many resource servers |
@@ -240,20 +242,30 @@ mine the original, so the facilitator then waits up to 30 seconds for whichever
 lands: the payment (the response reports success), the cancellation (failure
 with the original hash; the payer was not charged), or neither
 (`settlement_pending` with the original hash, which may still land). The
-cancellation's hash is logged.
+cancellation's hash is logged. If neither lands, the wallet's nonce is resynced
+from the node so later settlements do not queue behind the gap.
 
 **Idempotency.** A `/settle` retry for the same payload joins the attempt in
 flight, or — once a transaction was broadcast — gets the recorded outcome for
-10 minutes instead of a second transaction.
+10 minutes instead of a second transaction. A v2 `settlement_pending` outcome
+is not replayed: for an hour, a retry waits on the transaction already
+broadcast and reports how it ended, settled or still pending, without
+broadcasting again. The SDK's v1 schemes keep no pending state, so a v1 pending
+outcome is replayed like any other.
+A send that errors after the node accepted it (a lost reply) is recognized by
+its hash, so it is not reported as unsent.
 
 **Scaling.** Instances are stateless apart from three things, all in-process:
 nonces are serialized per process, so **each replica needs its own settlement
 wallet**; the rate limiters need a shared store for a cluster-wide limit; and
-the settlement log only deduplicates retries that reach the same replica.
+the settlement ledger only deduplicates retries that reach the same replica
+until a shared implementation replaces the in-memory one.
 
 **Timeouts.** Verification is a signature check; settlement waits on block
 inclusion. `RECEIPT_TIMEOUT` must stay below `SETTLE_TIMEOUT`, which is enforced
-at startup.
+at startup. `SHUTDOWN_TIMEOUT` defaults to `SETTLE_TIMEOUT` + 30s so a SIGTERM
+lets settlements in flight report their outcome; the orchestrator's grace
+period must be longer still.
 
 **Duplicate settlement.** On Solana the same transaction can be submitted twice
 before the first confirms, and the RPC reports success both times. The shared
@@ -264,7 +276,10 @@ before the first confirms, and the RPC reports success both times. The shared
 `facilitator_rate_limited_total`, `facilitator_settle_rejected_total`,
 `facilitator_wallet_balance`, and duration
 histograms for verify and settle. Alert on settlement failure rate and confirmation
-latency, not just error counts.
+latency, not just error counts. The `network` and `scheme` labels carry only
+registered kinds; a request naming anything else is counted under `other`, so
+callers cannot add series. A v1 payment is labeled, logged and policed under its
+CAIP-2 network (`eip155:84532`, not `base-sepolia`).
 
 ## Layout
 
@@ -272,14 +287,15 @@ latency, not just error counts.
 cmd/facilitator/            entrypoint, wire injector, graceful shutdown
 internal/config/            environment parsing and validation
 internal/domain/
-  payment/                  documents, results, policy, processor port
+  payment/                  requests, results, policy, processor and ledger ports
   wallet/                   settlement wallet balances + reader port
   ratelimit/ telemetry/     policy and metrics ports
 internal/app/
   payment/                  verify / settle / list supported use cases
   wallet/                   balance checks and the watch loop
 internal/infra/
-  x402/                     x402 SDK adapter: schemes, error translation
+  x402/                     x402 SDK adapter: schemes, metadata, error translation
+  ledger/                   settlement ledger (in memory)
   chain/evm/ chain/svm/     signers and settlement wallets
   ratelimit/ telemetry/     sliding window, Prometheus registry
   logger/                   slog setup

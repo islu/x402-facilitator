@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"math/big"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/islu/x402-facilitator/internal/domain/payment"
 	"github.com/islu/x402-facilitator/internal/domain/telemetry"
+	mocks "github.com/islu/x402-facilitator/internal/mocks/domain"
 )
 
 func Test_SettlePayment(t *testing.T) {
@@ -80,15 +83,6 @@ func Test_SettlePayment(t *testing.T) {
 			amount: "1000000",
 			setup: func(d *serviceDeps) {
 				d.policy = ceilingPolicy(1_000_000)
-				d.processor.EXPECT().
-					Settle(gomock.Any(), gomock.Any()).
-					Return(payment.SettleResult{Success: true, Network: testNetwork}, nil)
-			},
-		},
-		{
-			name:   "an amount above the ceiling with no ceiling configured settles",
-			amount: "999999999999",
-			setup: func(d *serviceDeps) {
 				d.processor.EXPECT().
 					Settle(gomock.Any(), gomock.Any()).
 					Return(payment.SettleResult{Success: true, Network: testNetwork}, nil)
@@ -172,6 +166,12 @@ func ceilingPolicy(ceiling int64) payment.Policy {
 	}}
 }
 
+func reconcilableErr() error {
+	failed := payment.NewSettlementError("settlement_pending", "", testPayer, testNetwork, "0xdead")
+	failed.Reconcilable = true
+	return failed
+}
+
 func Test_SettlePayment_Idempotent(t *testing.T) {
 	settled := payment.SettleResult{Success: true, Transaction: "0xdead", Network: testNetwork, Payer: testPayer}
 	reverted := payment.NewSettlementError("transaction_failed", "reverted", testPayer, testNetwork, "0xdead")
@@ -194,6 +194,22 @@ func Test_SettlePayment_Idempotent(t *testing.T) {
 		{
 			name:      "a retry after a broadcast failure replays it instead of re-broadcasting",
 			firstErr:  reverted,
+			wantCalls: 1,
+		},
+		{
+			// The transaction may still land; replaying the pending answer would
+			// tell a payer charged by that late confirmation the payment failed.
+			// The mechanism reconciles the retry against the broadcast hash
+			// rather than broadcasting again.
+			name:      "a retry after a reconcilable settlement reaches the mechanism",
+			firstErr:  reconcilableErr(),
+			wantCalls: 2,
+		},
+		{
+			// A scheme that keeps no pending state would broadcast again.
+			name: "a retry after a pending settlement the mechanism cannot reconcile replays it",
+			firstErr: payment.NewSettlementError(
+				"settlement_pending", "", testPayer, testNetwork, "0xdead"),
 			wantCalls: 1,
 		},
 		{
@@ -306,6 +322,32 @@ func Test_SettlePayment_CallerCancelDoesNotReachMechanism(t *testing.T) {
 	assert.Equal(t, "0xdead", result.Transaction)
 }
 
+// A panic in the mechanism must not leave the payment in flight forever: a
+// retry would otherwise wait on it until its deadline, every time.
+func Test_SettlePayment_PanicReleasesTheEntry(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	deps := newServiceDeps(ctrl)
+	calls := 0
+	deps.processor.EXPECT().Settle(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, payment.Request) (payment.SettleResult, error) {
+			calls++
+			if calls == 1 {
+				panic("mechanism bug")
+			}
+			return payment.SettleResult{Success: true, Transaction: "0xdead"}, nil
+		}).Times(2)
+	svc := newService(deps)
+	req := evmRequest(t, "1000")
+
+	assert.Panics(t, func() { _, _ = svc.SettlePayment(context.Background(), req) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, err := svc.SettlePayment(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, "0xdead", result.Transaction)
+}
+
 func Test_ListSupported(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -374,4 +416,69 @@ func reordered(t *testing.T, doc []byte) []byte {
 	b.WriteString(" }")
 	require.NotEqual(t, string(doc), b.String())
 	return b.Bytes()
+}
+
+// brokenLedger cannot be read, as a durable store can fail.
+type brokenLedger struct{ testLedger }
+
+func (*brokenLedger) Outcome(context.Context, string) (payment.Outcome, bool, error) {
+	return payment.Outcome{}, false, errors.New("ledger unreachable")
+}
+
+// Not knowing whether the payment already settled is no verdict: guessing
+// "nothing recorded" could broadcast it a second time.
+func Test_SettlePayment_UnreadableLedgerDoesNotSettle(t *testing.T) {
+	deps := newServiceDeps(gomock.NewController(t)) // the processor expects no Settle
+	svc := newService(deps)
+	svc.settlements = newSettlementLog(&brokenLedger{})
+
+	_, err := svc.SettlePayment(context.Background(), evmRequest(t, "1000"))
+
+	require.ErrorContains(t, err, "ledger unreachable")
+	var failed *payment.SettlementError
+	assert.NotErrorAs(t, err, &failed, "a system error, not a verdict on the payment")
+}
+
+// A reconcile retry's transaction is already out: a quota used up since must
+// not answer rate_limited with no hash for a payer the transaction charged.
+func Test_SettlePayment_ReconcileSkipsAdmission(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	deps := newServiceDeps(ctrl)
+	limiter := &countingLimiter{remaining: 1}
+	deps.limiter = limiter
+	settled := payment.SettleResult{Success: true, Transaction: "0xdead", Network: testNetwork, Payer: testPayer}
+	gomock.InOrder(
+		deps.processor.EXPECT().Settle(gomock.Any(), gomock.Any()).Return(payment.SettleResult{}, reconcilableErr()),
+		deps.processor.EXPECT().Settle(gomock.Any(), gomock.Any()).Return(settled, nil),
+	)
+	svc := newService(deps)
+	req := evmRequest(t, "1000")
+
+	_, err := svc.SettlePayment(context.Background(), req)
+	require.Error(t, err)
+	limiter.remaining = 0 // verifications used the quota up meanwhile
+
+	result, err := svc.SettlePayment(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, settled, result)
+}
+
+// The facilitator's own refusal names the network as the request did, as the
+// mechanism's answers do: a v1 payment keeps its alias.
+func Test_SettlePayment_RefusalEchoesRequestNetwork(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	deps := newServiceDeps(ctrl)
+	deps.limiter = &countingLimiter{remaining: 0}
+	processor := mocks.NewMockProcessor(ctrl)
+	processor.EXPECT().Describe(gomock.Any()).Return(payment.Metadata{
+		Version: 1, Network: testNetwork, RequestNetwork: "base-sepolia", Payer: testPayer,
+	})
+	deps.processor = processor
+
+	_, err := newService(deps).SettlePayment(context.Background(), evmRequest(t, "1000"))
+
+	var failed *payment.SettlementError
+	require.ErrorAs(t, err, &failed)
+	assert.Equal(t, payment.ReasonRateLimited, failed.Reason)
+	assert.Equal(t, "base-sepolia", failed.Network)
 }

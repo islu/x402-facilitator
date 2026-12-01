@@ -6,12 +6,14 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/big"
+	"net/netip"
 	"os"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,29 +21,31 @@ import (
 	"github.com/islu/x402-facilitator/internal/domain/payment"
 )
 
-// EVMNetwork is one registered EVM network and the wallet that settles on it.
-type EVMNetwork struct {
+// NetworkBase is what every registered network has, whatever its chain family.
+type NetworkBase struct {
 	// Network is the CAIP-2 identifier, e.g. "eip155:84532".
 	Network string
-	// ChainID is derived from the CAIP-2 reference and checked against the RPC
-	// endpoint at startup so a mismatched RPC URL fails fast instead of
-	// broadcasting on the wrong chain.
-	ChainID *big.Int
 	RPCURL  string
-	// PrivateKey is the settlement wallet for this network. Best practice is one
-	// wallet per network (see EVM_PRIVATE_KEYS).
+	// PrivateKey is the wallet that settles on this network. Best practice is
+	// one wallet per network (see EVM_PRIVATE_KEYS / SVM_PRIVATE_KEYS).
 	PrivateKey string
 	// V1Alias is the legacy (pre-CAIP-2) network name, e.g. "base-sepolia".
 	// Empty means no V1 scheme is registered for this network.
 	V1Alias string
 }
 
+// EVMNetwork is one registered EVM network and the wallet that settles on it.
+type EVMNetwork struct {
+	NetworkBase
+	// ChainID is derived from the CAIP-2 reference and checked against the RPC
+	// endpoint at startup so a mismatched RPC URL fails fast instead of
+	// broadcasting on the wrong chain.
+	ChainID *big.Int
+}
+
 // SVMNetwork is one registered Solana network and the fee payer that settles on it.
 type SVMNetwork struct {
-	Network    string
-	RPCURL     string
-	PrivateKey string
-	V1Alias    string
+	NetworkBase
 }
 
 // Config is the fully resolved facilitator configuration.
@@ -125,151 +129,182 @@ var v1Aliases = map[string]string{
 // Load reads configuration from the process environment.
 //
 // Returns an error describing every problem found, so a misconfigured
-// deployment fails at startup rather than on the first payment.
-func Load() (*Config, error) { //nolint:gocognit // a flat list of settings, each with its own error check
+// deployment fails at startup rather than on the first payment. A malformed
+// number or flag fails like every other setting: falling back to the default
+// would, for the rate limits, silently turn a typo into "no limit".
+func Load() (*Config, error) {
+	env := &envReader{}
 	cfg := &Config{
-		Port:                    envString("PORT", "4022"),
-		AdminPort:               envString("ADMIN_PORT", "9090"),
-		LogLevel:                parseLogLevel(envString("LOG_LEVEL", "info")),
-		LogJSON:                 envBool("LOG_JSON", true),
+		Port:                    env.String("PORT", "4022"),
+		AdminPort:               env.String("ADMIN_PORT", "9090"),
 		TrustedProxies:          splitList(os.Getenv("TRUSTED_PROXIES")),
 		EIP6492AllowedFactories: splitList(os.Getenv("EIP6492_ALLOWED_FACTORIES")),
-		SimulateInSettle:        envBool("SIMULATE_IN_SETTLE", false),
-		GasLimit:                uint64(envInt("GAS_LIMIT", 300_000)),
+		LogJSON:                 env.Bool("LOG_JSON", true),
+		SimulateInSettle:        env.Bool("SIMULATE_IN_SETTLE", false),
+		GasLimit:                uint64(env.Int("GAS_LIMIT", 300_000)),
+		RateLimitPerMinute:      env.Int("RATE_LIMIT_PER_MINUTE", 0),
+		RateLimitPerIPPerMinute: env.Int("RATE_LIMIT_PER_IP_PER_MINUTE", 0),
+		VerifyTimeout:           env.Duration("VERIFY_TIMEOUT", 30*time.Second),
+		SettleTimeout:           env.Duration("SETTLE_TIMEOUT", 90*time.Second),
+		ReceiptTimeout:          env.Duration("RECEIPT_TIMEOUT", 60*time.Second),
+		BalanceCheckInterval:    env.Duration("BALANCE_CHECK_INTERVAL", 5*time.Minute),
+		MaxFeePerGasWei:         env.GweiAsWei("MAX_GAS_PRICE_GWEI"),
+		MinBalanceWei:           env.BigInt("MIN_BALANCE_WEI", big.NewInt(5e16)),     // 0.05 ETH
+		MinBalanceLamports:      env.BigInt("MIN_BALANCE_LAMPORTS", big.NewInt(5e7)), // 0.05 SOL
 	}
+	level, err := parseLogLevel(env.String("LOG_LEVEL", "info"))
+	env.record(err)
+	cfg.LogLevel = level
+	// Its default is derived from SETTLE_TIMEOUT, read above.
+	cfg.ShutdownTimeout = env.Duration("SHUTDOWN_TIMEOUT", cfg.SettleDrain())
 
-	var errs []string
-	fail := func(format string, args ...any) {
-		errs = append(errs, fmt.Sprintf(format, args...))
-	}
-
-	var err error
-	if cfg.VerifyTimeout, err = envDuration("VERIFY_TIMEOUT", 30*time.Second); err != nil {
-		fail("%v", err)
-	}
-	if cfg.SettleTimeout, err = envDuration("SETTLE_TIMEOUT", 90*time.Second); err != nil {
-		fail("%v", err)
-	}
-	if cfg.ShutdownTimeout, err = envDuration("SHUTDOWN_TIMEOUT", 30*time.Second); err != nil {
-		fail("%v", err)
-	}
-	if cfg.ReceiptTimeout, err = envDuration("RECEIPT_TIMEOUT", 60*time.Second); err != nil {
-		fail("%v", err)
-	}
-	if cfg.BalanceCheckInterval, err = envDuration("BALANCE_CHECK_INTERVAL", 5*time.Minute); err != nil {
-		fail("%v", err)
-	}
-
-	if cfg.MaxFeePerGasWei, err = envGweiAsWei("MAX_GAS_PRICE_GWEI"); err != nil {
-		fail("%v", err)
-	}
-	if cfg.MinBalanceWei, err = envBigInt("MIN_BALANCE_WEI"); err != nil {
-		fail("%v", err)
-	}
-	if cfg.MinBalanceWei == nil {
-		// 0.05 ETH.
-		cfg.MinBalanceWei = big.NewInt(5e16)
-	}
-	if cfg.MinBalanceLamports, err = envBigInt("MIN_BALANCE_LAMPORTS"); err != nil {
-		fail("%v", err)
-	}
-	if cfg.MinBalanceLamports == nil {
-		// 0.05 SOL.
-		cfg.MinBalanceLamports = big.NewInt(5e7)
+	for _, proxy := range cfg.TrustedProxies {
+		if !validProxy(proxy) {
+			env.fail("TRUSTED_PROXIES: %q is not an IP address or CIDR range", proxy)
+		}
 	}
 	if strings.TrimSpace(os.Getenv("MAX_SETTLE_AMOUNT")) != "" {
 		// One ceiling across assets with different decimals limited nothing;
 		// failing beats silently dropping a limit the operator relied on.
-		fail("MAX_SETTLE_AMOUNT was replaced by per-asset limits: set ALLOWED_ASSETS=<network>/<asset>=<max>")
+		env.fail("MAX_SETTLE_AMOUNT was replaced by per-asset limits: set ALLOWED_ASSETS=<network>/<asset>=<max>")
 	}
-	cfg.RateLimitPerMinute = envInt("RATE_LIMIT_PER_MINUTE", 0)
-	cfg.RateLimitPerIPPerMinute = envInt("RATE_LIMIT_PER_IP_PER_MINUTE", 0)
 	if cfg.AdminPort == cfg.Port {
-		fail("ADMIN_PORT must differ from PORT (%s): /metrics must not be public", cfg.Port)
+		env.fail("ADMIN_PORT must differ from PORT (%s): /metrics must not be public", cfg.Port)
 	}
 
-	evmRPCs, err := parseNetworkMap("EVM_RPC_URLS")
-	if err != nil {
-		fail("%v", err)
+	enableV1 := env.Bool("ENABLE_V1", true)
+	for _, base := range resolveNetworks(env, "EVM", enableV1, func(network string) error {
+		_, err := evmChainIDFromCAIP2(network)
+		return err
+	}) {
+		chainID, _ := evmChainIDFromCAIP2(base.Network) // validated above
+		cfg.EVMNetworks = append(cfg.EVMNetworks, EVMNetwork{NetworkBase: base, ChainID: chainID})
 	}
-	svmRPCs, err := parseNetworkMap("SVM_RPC_URLS")
-	if err != nil {
-		fail("%v", err)
-	}
-	evmKeys, err := parseNetworkMap("EVM_PRIVATE_KEYS")
-	if err != nil {
-		fail("%v", err)
-	}
-	svmKeys, err := parseNetworkMap("SVM_PRIVATE_KEYS")
-	if err != nil {
-		fail("%v", err)
-	}
-	evmAliases, err := parseNetworkMap("EVM_V1_ALIASES")
-	if err != nil {
-		fail("%v", err)
-	}
-	svmAliases, err := parseNetworkMap("SVM_V1_ALIASES")
-	if err != nil {
-		fail("%v", err)
-	}
-
-	enableV1 := envBool("ENABLE_V1", true)
-	defaultEVMKey := strings.TrimSpace(os.Getenv("EVM_PRIVATE_KEY"))
-	defaultSVMKey := strings.TrimSpace(os.Getenv("SVM_PRIVATE_KEY"))
-
-	for _, network := range sortedKeys(evmRPCs) {
-		chainID, cErr := evmChainIDFromCAIP2(network)
-		if cErr != nil {
-			fail("EVM_RPC_URLS: %v", cErr)
-			continue
-		}
-		key := firstNonEmpty(evmKeys[network], defaultEVMKey)
-		if key == "" {
-			fail("no private key for %s: set EVM_PRIVATE_KEY or EVM_PRIVATE_KEYS[%s]", network, network)
-			continue
-		}
-		cfg.EVMNetworks = append(cfg.EVMNetworks, EVMNetwork{
-			Network:    network,
-			ChainID:    chainID,
-			RPCURL:     evmRPCs[network],
-			PrivateKey: key,
-			V1Alias:    resolveV1Alias(enableV1, network, evmAliases),
-		})
-	}
-
-	for _, network := range sortedKeys(svmRPCs) {
+	for _, base := range resolveNetworks(env, "SVM", enableV1, func(network string) error {
 		if !strings.HasPrefix(network, "solana:") {
-			fail("SVM_RPC_URLS: %q is not a solana CAIP-2 network", network)
-			continue
+			return fmt.Errorf("%q is not a solana CAIP-2 network", network)
 		}
-		key := firstNonEmpty(svmKeys[network], defaultSVMKey)
-		if key == "" {
-			fail("no private key for %s: set SVM_PRIVATE_KEY or SVM_PRIVATE_KEYS[%s]", network, network)
-			continue
-		}
-		cfg.SVMNetworks = append(cfg.SVMNetworks, SVMNetwork{
-			Network:    network,
-			RPCURL:     svmRPCs[network],
-			PrivateKey: key,
-			V1Alias:    resolveV1Alias(enableV1, network, svmAliases),
-		})
+		return nil
+	}) {
+		cfg.SVMNetworks = append(cfg.SVMNetworks, SVMNetwork{NetworkBase: base})
 	}
 
-	if cfg.AllowedAssets, err = parseAllowedAssets(cfg.Networks()); err != nil {
-		fail("%v", err)
-	}
+	cfg.AllowedAssets, err = parseAllowedAssets(cfg.Networks())
+	env.record(err)
 
-	if len(cfg.EVMNetworks) == 0 && len(cfg.SVMNetworks) == 0 && len(errs) == 0 {
-		fail("no networks configured: set EVM_RPC_URLS and/or SVM_RPC_URLS")
+	if len(cfg.EVMNetworks) == 0 && len(cfg.SVMNetworks) == 0 && len(env.errs) == 0 {
+		env.fail("no networks configured: set EVM_RPC_URLS and/or SVM_RPC_URLS")
 	}
 	if cfg.ReceiptTimeout >= cfg.SettleTimeout {
-		fail("RECEIPT_TIMEOUT (%s) must be shorter than SETTLE_TIMEOUT (%s)", cfg.ReceiptTimeout, cfg.SettleTimeout)
+		env.fail("RECEIPT_TIMEOUT (%s) must be shorter than SETTLE_TIMEOUT (%s)", cfg.ReceiptTimeout, cfg.SettleTimeout)
 	}
 
-	if len(errs) > 0 {
-		return nil, fmt.Errorf("invalid configuration:\n  - %s", strings.Join(errs, "\n  - "))
+	if len(env.errs) > 0 {
+		return nil, fmt.Errorf("invalid configuration:\n  - %s", strings.Join(env.errs, "\n  - "))
 	}
 	return cfg, nil
+}
+
+// resolveNetworks reads one chain family's networks: <FAMILY>_RPC_URLS names
+// them, <FAMILY>_PRIVATE_KEYS and <FAMILY>_PRIVATE_KEY give each its wallet,
+// <FAMILY>_V1_ALIASES overrides its legacy name. A network validate refuses,
+// or one without a key, is reported and left out.
+func resolveNetworks(env *envReader, family string, enableV1 bool, validate func(string) error) []NetworkBase {
+	rpcVar := family + "_RPC_URLS"
+	rpcs := env.NetworkMap(rpcVar)
+	keys := env.NetworkMap(family + "_PRIVATE_KEYS")
+	aliases := env.NetworkMap(family + "_V1_ALIASES")
+	defaultKey := strings.TrimSpace(os.Getenv(family + "_PRIVATE_KEY"))
+
+	var out []NetworkBase
+	for _, network := range sortedKeys(rpcs) {
+		if err := validate(network); err != nil {
+			env.fail("%s: %v", rpcVar, err)
+			continue
+		}
+		key := firstNonEmpty(keys[network], defaultKey)
+		if key == "" {
+			env.fail("no private key for %s: set %s_PRIVATE_KEY or %s_PRIVATE_KEYS[%s]", network, family, family, network)
+			continue
+		}
+		out = append(out, NetworkBase{
+			Network:    network,
+			RPCURL:     rpcs[network],
+			PrivateKey: key,
+			V1Alias:    resolveV1Alias(enableV1, network, aliases),
+		})
+	}
+	return out
+}
+
+// envReader reads settings and collects every problem instead of stopping at
+// the first, so one boot reports them all. Each method returns its fallback
+// when the variable is unset or unreadable.
+type envReader struct {
+	errs []string
+}
+
+func (r *envReader) fail(format string, args ...any) {
+	r.errs = append(r.errs, fmt.Sprintf(format, args...))
+}
+
+// record notes err, if any.
+func (r *envReader) record(err error) {
+	if err != nil {
+		r.fail("%v", err)
+	}
+}
+
+func (r *envReader) String(name, fallback string) string { return envString(name, fallback) }
+
+func (r *envReader) Bool(name string, fallback bool) bool {
+	v, err := envBool(name, fallback)
+	r.record(err)
+	return v
+}
+
+func (r *envReader) Int(name string, fallback int) int {
+	v, err := envInt(name, fallback)
+	r.record(err)
+	return v
+}
+
+func (r *envReader) Duration(name string, fallback time.Duration) time.Duration {
+	v, err := envDuration(name, fallback)
+	r.record(err)
+	return v
+}
+
+func (r *envReader) GweiAsWei(name string) *big.Int {
+	v, err := envGweiAsWei(name)
+	r.record(err)
+	return v
+}
+
+// BigInt reads an atomic-unit amount, fallback when unset.
+func (r *envReader) BigInt(name string, fallback *big.Int) *big.Int {
+	v, err := envBigInt(name)
+	r.record(err)
+	return cmp.Or(v, fallback)
+}
+
+func (r *envReader) NetworkMap(name string) map[string]string {
+	v, err := parseNetworkMap(name)
+	r.record(err)
+	return v
+}
+
+// SettleOutcomeBudget is how long an EVM settlement may run past SETTLE_TIMEOUT
+// to cancel a transaction whose receipt never came and learn which of the two
+// landed. The EVM signer's giveUp uses it as its budget.
+const SettleOutcomeBudget = 30 * time.Second
+
+// SettleDrain is the longest a settlement can still be running after it
+// started: the settle budget plus the stuck-transaction outcome. A shutdown
+// shorter than this can cut off a settlement that has already broadcast, so
+// the resource server never learns whether the payer was charged.
+func (c *Config) SettleDrain() time.Duration {
+	return c.SettleTimeout + SettleOutcomeBudget
 }
 
 // Networks lists every registered network, for logging and readiness output.
@@ -396,12 +431,7 @@ func parseNetworkMap(name string) (map[string]string, error) {
 // sortedKeys returns map keys in a stable order, so /supported output and
 // startup logs do not reshuffle between runs.
 func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	return slices.Sorted(maps.Keys(m))
 }
 
 func splitList(raw string) []string {
@@ -430,28 +460,39 @@ func envString(name, fallback string) string {
 	return fallback
 }
 
-func envInt(name string, fallback int) int {
+func envInt(name string, fallback int) (int, error) {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
-		return fallback
+		return fallback, nil
 	}
 	v, err := strconv.Atoi(raw)
 	if err != nil || v < 0 {
-		return fallback
+		return fallback, fmt.Errorf("%s: %q is not a non-negative integer", name, raw)
 	}
-	return v
+	return v, nil
 }
 
-func envBool(name string, fallback bool) bool {
+func envBool(name string, fallback bool) (bool, error) {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
-		return fallback
+		return fallback, nil
 	}
 	v, err := strconv.ParseBool(raw)
 	if err != nil {
-		return fallback
+		return fallback, fmt.Errorf("%s: %q is not a boolean (true or false)", name, raw)
 	}
-	return v
+	return v, nil
+}
+
+// validProxy reports whether entry is an IP address or CIDR range, the forms
+// gin's SetTrustedProxies accepts. A zoned IPv6 address (fe80::1%eth0) parses
+// here but not in gin, which then drops the whole list.
+func validProxy(entry string) bool {
+	if _, err := netip.ParsePrefix(entry); err == nil {
+		return true
+	}
+	addr, err := netip.ParseAddr(entry)
+	return err == nil && addr.Zone() == ""
 }
 
 func envDuration(name string, fallback time.Duration) (time.Duration, error) {
@@ -489,15 +530,16 @@ func envGweiAsWei(name string) (*big.Int, error) {
 	return gwei.Mul(gwei, big.NewInt(1e9)), nil
 }
 
-func parseLogLevel(raw string) slog.Level {
-	switch strings.ToLower(raw) {
-	case "debug":
-		return slog.LevelDebug
-	case "warn", "warning":
-		return slog.LevelWarn
-	case "error":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
+// parseLogLevel reads a slog level name (debug, info, warn, error, case
+// insensitive, also "warning"). Like every other setting, a value it cannot
+// read fails the boot rather than silently logging at another level.
+func parseLogLevel(raw string) (slog.Level, error) {
+	if strings.EqualFold(strings.TrimSpace(raw), "warning") {
+		raw = "warn"
 	}
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(strings.TrimSpace(raw))); err != nil {
+		return 0, fmt.Errorf("LOG_LEVEL: %q is not one of debug, info, warn, error", raw)
+	}
+	return level, nil
 }

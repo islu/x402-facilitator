@@ -1,7 +1,9 @@
 package config
 
 import (
+	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -93,6 +95,42 @@ func Test_Load(t *testing.T) {
 			},
 			assert: func(t *testing.T, cfg *Config) {
 				assert.Empty(t, cfg.EVMNetworks[0].V1Alias)
+			},
+		},
+		{
+			name: "log levels are read case-insensitively, warning included",
+			env: map[string]string{
+				"EVM_RPC_URLS":    "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY": "0xabc",
+				"LOG_LEVEL":       "Warning",
+			},
+			assert: func(t *testing.T, cfg *Config) {
+				assert.Equal(t, slog.LevelWarn, cfg.LogLevel)
+			},
+		},
+		{
+			// A shorter drain cuts off a settlement that already broadcast.
+			name: "the shutdown drain defaults to the longest a settlement runs",
+			env: map[string]string{
+				"EVM_RPC_URLS":    "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY": "0xabc",
+				"SETTLE_TIMEOUT":  "60s",
+				"RECEIPT_TIMEOUT": "40s",
+			},
+			assert: func(t *testing.T, cfg *Config) {
+				assert.Equal(t, 90*time.Second, cfg.ShutdownTimeout)
+				assert.Equal(t, cfg.SettleDrain(), cfg.ShutdownTimeout)
+			},
+		},
+		{
+			name: "an explicit shutdown drain is kept",
+			env: map[string]string{
+				"EVM_RPC_URLS":     "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY":  "0xabc",
+				"SHUTDOWN_TIMEOUT": "45s",
+			},
+			assert: func(t *testing.T, cfg *Config) {
+				assert.Equal(t, 45*time.Second, cfg.ShutdownTimeout)
 			},
 		},
 		{
@@ -208,6 +246,16 @@ func Test_Load_Errors(t *testing.T) {
 			name:    "no networks configured",
 			env:     map[string]string{},
 			wantErr: "no networks configured",
+		},
+		{
+			// A typo used to log at info, hiding the debug output it asked for.
+			name: "an unreadable log level",
+			env: map[string]string{
+				"EVM_RPC_URLS":    "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY": "0xabc",
+				"LOG_LEVEL":       "verbose",
+			},
+			wantErr: "LOG_LEVEL",
 		},
 		{
 			name:    "a network without a key",
@@ -332,6 +380,44 @@ func Test_Load_Errors(t *testing.T) {
 				"ADMIN_PORT":      "4022",
 			},
 			wantErr: "ADMIN_PORT must differ from PORT",
+		},
+		{
+			// Falling back to the default 0 would turn a typo into no limit.
+			name: "a malformed rate limit",
+			env: map[string]string{
+				"EVM_RPC_URLS":          "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY":       "0xabc",
+				"RATE_LIMIT_PER_MINUTE": "60/min",
+			},
+			wantErr: "RATE_LIMIT_PER_MINUTE",
+		},
+		{
+			name: "a malformed boolean",
+			env: map[string]string{
+				"EVM_RPC_URLS":       "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY":    "0xabc",
+				"SIMULATE_IN_SETTLE": "yes",
+			},
+			wantErr: "is not a boolean",
+		},
+		{
+			name: "a trusted proxy that is not an address",
+			env: map[string]string{
+				"EVM_RPC_URLS":    "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY": "0xabc",
+				"TRUSTED_PROXIES": "10.0.0.0/8,loadbalancer",
+			},
+			wantErr: "TRUSTED_PROXIES",
+		},
+		{
+			// gin cannot parse a zone, and would then drop the whole list.
+			name: "a zoned IPv6 trusted proxy",
+			env: map[string]string{
+				"EVM_RPC_URLS":    "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY": "0xabc",
+				"TRUSTED_PROXIES": "fe80::1%eth0,10.0.0.0/8",
+			},
+			wantErr: "TRUSTED_PROXIES",
 		},
 	}
 
