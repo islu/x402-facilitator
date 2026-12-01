@@ -18,7 +18,9 @@ import "context"
 //
 // How long each is kept is the implementation's choice, made for both
 // together: a pending broadcast has to outlive a retry that may come after
-// the outcome log has forgotten the attempt.
+// the outcome log has forgotten the attempt, and a reconcilable failure's
+// outcome — which lets that retry past the rate limit — has to last as long
+// as the pending broadcast.
 type Ledger interface {
 	// Outcome returns the recorded outcome for a settlement key.
 	Outcome(ctx context.Context, key string) (Outcome, bool, error)

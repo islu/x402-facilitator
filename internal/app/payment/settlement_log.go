@@ -138,11 +138,6 @@ func (l *settlementLog) begin(ctx context.Context, key string) (*settlementEntry
 // settled or still pending. A pending failure the mechanism cannot reconcile
 // is replayed: a retry would broadcast a second transaction.
 //
-// ponytail: the reconcilable mark lives as long as an outcome
-// (ledger.OutcomeRetention), not as long as the pending record; a retry after
-// it is admitted like a new payment again. Keep it with the pending record if
-// retries that late matter.
-//
 // The error is the ledger's, when it could not record: the waiters already
 // have their answer, but a later retry will not find it.
 func (l *settlementLog) finish(ctx context.Context, key string, entry *settlementEntry, result payment.SettleResult, err error) error {

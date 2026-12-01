@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -356,7 +357,7 @@ func TestEVMPendingSettlementLandsBeforeTheRetry(t *testing.T) {
 func TestEVMBroadcastErrorAfterAcceptance(t *testing.T) {
 	t.Parallel()
 	s, env := prepareEVM(t)
-	node := newLossyRPC(t, s.chain.url, false)
+	node := newLossyRPC(t, s.chain.url)
 	f := startFacilitator(t, append(env, "EVM_RPC_URLS="+evmNetwork+"="+node.URL)...)
 	body := s.pay("10000")
 
@@ -378,7 +379,29 @@ func TestEVMBroadcastErrorAfterAcceptance(t *testing.T) {
 func TestEVMBroadcastChecksUnanswered(t *testing.T) {
 	t.Parallel()
 	s, env := prepareEVM(t)
-	node := newLossyRPC(t, s.chain.url, true)
+	node := newLossyRPC(t, s.chain.url, "eth_getTransactionByHash", "eth_sendRawTransaction")
+	f := startFacilitator(t, append(env, "EVM_RPC_URLS="+evmNetwork+"="+node.URL)...)
+	body := s.pay("10000")
+
+	settled := f.settle(body)
+	require.Equal(t, 1, node.lost(), "the send's reply was lost")
+	require.True(t, settled.Success, settled.ErrorReason)
+	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator), "gas paid once")
+	assert.Equal(t, int64(10000), s.chain.balance(s.token, s.payTo))
+	assert.Equal(t, true, s.chain.tokenCall(s.token, "authorizationState", s.buyer, authorizationNonce(t, body)))
+
+	assert.Equal(t, settled, f.settle(body))
+	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator))
+}
+
+// The send's reply is lost and the payment is mined before the checks; the
+// lookup by hash misses it (an index that lags) and the reoffer is refused as
+// "nonce too low". That refusal is the payment itself having landed, so its
+// hash must be kept.
+func TestEVMBroadcastCheckFindsTheNonceUsed(t *testing.T) {
+	t.Parallel()
+	s, env := prepareEVM(t)
+	node := newLossyRPC(t, s.chain.url, "eth_getTransactionByHash")
 	f := startFacilitator(t, append(env, "EVM_RPC_URLS="+evmNetwork+"="+node.URL)...)
 	body := s.pay("10000")
 
@@ -395,8 +418,8 @@ func TestEVMBroadcastChecksUnanswered(t *testing.T) {
 
 // lossyRPC forwards JSON-RPC to a node, but answers the first
 // eth_sendRawTransaction with an error after the node has accepted it, the way
-// a reply lost to a timeout looks to the caller. When silent, every send and
-// lookup by hash after that gets no JSON-RPC answer at all (a 502), the way an
+// a reply lost to a timeout looks to the caller. Every later call to one of the
+// unanswered methods gets no JSON-RPC answer at all (a 502), the way an
 // unreachable node looks.
 type lossyRPC struct {
 	*httptest.Server
@@ -404,7 +427,7 @@ type lossyRPC struct {
 	sends int
 }
 
-func newLossyRPC(t *testing.T, upstream string, silent bool) *lossyRPC {
+func newLossyRPC(t *testing.T, upstream string, unanswered ...string) *lossyRPC {
 	t.Helper()
 	p := &lossyRPC{}
 	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -428,9 +451,10 @@ func newLossyRPC(t *testing.T, upstream string, silent bool) *lossyRPC {
 		_ = json.Unmarshal(body, &call)
 		switch {
 		case call.Method == "eth_sendRawTransaction" && p.drop():
+			waitMined(t, upstream, reply) // the reply is lost only after the payment landed
 			reply = []byte(`{"jsonrpc":"2.0","id":` + string(call.ID) +
 				`,"error":{"code":-32000,"message":"upstream request timeout"}}`)
-		case silent && (call.Method == "eth_sendRawTransaction" || call.Method == "eth_getTransactionByHash"):
+		case slices.Contains(unanswered, call.Method):
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 			return
 		}
@@ -439,6 +463,30 @@ func newLossyRPC(t *testing.T, upstream string, silent bool) *lossyRPC {
 	}))
 	t.Cleanup(p.Close)
 	return p
+}
+
+// waitMined waits until the transaction whose eth_sendRawTransaction reply is
+// sendReply has a receipt upstream.
+func waitMined(t *testing.T, upstream string, sendReply []byte) {
+	var sent struct {
+		Result string `json:"result"`
+	}
+	if json.Unmarshal(sendReply, &sent) != nil || sent.Result == "" {
+		return // the node refused it: nothing to wait for
+	}
+	query := `{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["` + sent.Result + `"]}`
+	// assert, not require: this runs on the proxy's goroutine.
+	assert.Eventually(t, func() bool {
+		resp, err := http.Post(upstream, "application/json", strings.NewReader(query))
+		if err != nil {
+			return false
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var receipt struct {
+			Result json.RawMessage `json:"result"`
+		}
+		return json.NewDecoder(resp.Body).Decode(&receipt) == nil && string(receipt.Result) != "null" && len(receipt.Result) > 0
+	}, 5*time.Second, 50*time.Millisecond, "sent transaction not mined")
 }
 
 // drop reports whether to lose this reply: only the first send's.

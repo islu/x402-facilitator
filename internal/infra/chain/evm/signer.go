@@ -291,8 +291,8 @@ const broadcastChecks = 3
 // already know them) and looked up by hash. Either one succeeding means the
 // transaction is out, and the caller gets its hash.
 //
-// Only the node answering the offer with an error (a JSON-RPC error: nonce too
-// low, insufficient funds) refuses the transaction. Checks that get no answer
+// Only the node answering the offer with an error (a JSON-RPC error such as
+// insufficient funds) refuses the transaction. Checks that get no answer
 // at all — the node unreachable, ctx spent — prove nothing, so the send counts
 // as out: the receipt wait finds it, or giveUp cancels its nonce and answers
 // whichever way that goes.
@@ -321,7 +321,11 @@ func (s *Signer) broadcast(ctx context.Context, signed *gethtypes.Transaction) e
 			lastErr = nil
 			break
 		}
-		if lastErr = s.client.SendTransaction(ctx, signed); lastErr == nil || isAlreadyKnown(lastErr) {
+		// A reoffer refused for its nonce, when the first send was not, may be
+		// refused because the first send was mined meanwhile (and a lagging
+		// index missed it by hash): that too counts as out.
+		lastErr = s.client.SendTransaction(ctx, signed)
+		if lastErr == nil || isAlreadyKnown(lastErr) || isNonceTooLow(lastErr) && !isNonceTooLow(sendErr) {
 			lastErr = nil
 			break
 		}
@@ -333,6 +337,12 @@ func (s *Signer) broadcast(ctx context.Context, signed *gethtypes.Transaction) e
 	slog.WarnContext(ctx, "broadcast reported an error; the node holds the transaction or did not answer",
 		"network", s.network, "tx", signed.Hash().Hex(), "error", sendErr, "last_check_error", lastErr)
 	return nil
+}
+
+// isNonceTooLow reports a node refusing a transaction whose nonce is already
+// used on-chain.
+func isNonceTooLow(err error) bool {
+	return strings.Contains(strings.ToLower(err.Error()), "nonce too low")
 }
 
 // isAlreadyKnown reports a node refusing a transaction because it already

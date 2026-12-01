@@ -35,6 +35,24 @@ func Test_Memory_Outcome(t *testing.T) {
 	assert.False(t, ok, "an outcome past retention is forgotten")
 }
 
+// A reconcilable failure marks a retry that skips the rate limit; it must last
+// as long as the pending broadcast, or a late retry is refused with no hash.
+func Test_Memory_ReconcilableOutcomeLastsAsLongAsPending(t *testing.T) {
+	ctx := context.Background()
+	m, now := newClockedMemory()
+	failed := payment.NewSettlementError("settlement_pending", "", "0xpayer", "eip155:1", "0xdead")
+	failed.Reconcilable = true
+	require.NoError(t, m.RecordOutcome(ctx, "key", payment.Outcome{Failure: failed}))
+
+	*now = now.Add(30 * time.Minute)
+	_, ok, _ := m.Outcome(ctx, "key")
+	assert.True(t, ok, "kept past OutcomeRetention")
+
+	*now = now.Add(PendingRetention)
+	_, ok, _ = m.Outcome(ctx, "key")
+	assert.False(t, ok, "expires with the pending record")
+}
+
 func Test_Memory_Pending(t *testing.T) {
 	ctx := context.Background()
 	m, now := newClockedMemory()

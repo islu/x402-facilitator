@@ -13,7 +13,9 @@ import (
 // Retention, chosen together because they depend on each other.
 const (
 	// OutcomeRetention is how long an outcome is replayed. It only has to
-	// outlast a resource server's retry loop.
+	// outlast a resource server's retry loop. A reconcilable failure is kept
+	// for PendingRetention instead: it marks a retry that skips admission
+	// checks for as long as the broadcast it reconciles against is kept.
 	OutcomeRetention = 10 * time.Minute
 	// PendingRetention is how long a pending broadcast stays reconcilable. A
 	// pending settlement is not an outcome, so a retry finds nothing in the
@@ -67,7 +69,7 @@ func (m *Memory) Outcome(_ context.Context, key string) (payment.Outcome, bool, 
 
 	m.pruneLocked()
 	r, ok := m.outcomes[key]
-	if !ok || m.now().Sub(r.stored) > OutcomeRetention {
+	if !ok || m.now().Sub(r.stored) > outcomeRetention(r.value) {
 		return payment.Outcome{}, false, nil
 	}
 	return r.value, true, nil
@@ -126,6 +128,14 @@ func (m *Memory) ForgetPendingTransaction(_ context.Context, txHash string) erro
 	return nil
 }
 
+// outcomeRetention is how long o is kept (see OutcomeRetention).
+func outcomeRetention(o payment.Outcome) time.Duration {
+	if o.Failure != nil && o.Failure.Reconcilable {
+		return PendingRetention
+	}
+	return OutcomeRetention
+}
+
 // pruneLocked drops expired records, at most once per pruneEvery. Callers
 // must hold m.mu.
 func (m *Memory) pruneLocked() {
@@ -135,7 +145,7 @@ func (m *Memory) pruneLocked() {
 	}
 	m.lastPrune = now
 	for key, r := range m.outcomes {
-		if now.Sub(r.stored) > OutcomeRetention {
+		if now.Sub(r.stored) > outcomeRetention(r.value) {
 			delete(m.outcomes, key)
 		}
 	}
