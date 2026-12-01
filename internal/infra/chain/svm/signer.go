@@ -187,17 +187,17 @@ func (s *Signer) ConfirmTransaction(ctx context.Context, signature solana.Signat
 
 	for attempt := 0; ; attempt++ {
 		statuses, err := s.client.GetSignatureStatuses(ctx, true, signature)
-		if err == nil && statuses != nil && len(statuses.Value) > 0 && statuses.Value[0] != nil {
-			status := statuses.Value[0]
-			if status.Err != nil {
+		// A processed block can still be skipped, its outcome with it, so
+		// neither success nor failure counts below confirmed.
+		if err == nil && statuses != nil && len(statuses.Value) > 0 && statuses.Value[0] != nil &&
+			(statuses.Value[0].ConfirmationStatus == rpc.ConfirmationStatusConfirmed ||
+				statuses.Value[0].ConfirmationStatus == rpc.ConfirmationStatusFinalized) {
+			if status := statuses.Value[0]; status.Err != nil {
 				msg := fmt.Sprintf("transaction %s failed on-chain: %v", signature, status.Err)
 				s.recordFailure(signature, msg)
 				return &svmmech.TransactionOnchainFailureError{Message: msg}
 			}
-			if status.ConfirmationStatus == rpc.ConfirmationStatusConfirmed ||
-				status.ConfirmationStatus == rpc.ConfirmationStatusFinalized {
-				return nil
-			}
+			return nil
 		}
 
 		delay := svmmech.ConfirmRetryDelay

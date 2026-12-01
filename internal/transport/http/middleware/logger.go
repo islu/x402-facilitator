@@ -40,7 +40,7 @@ func RequestLogger(logger *slog.Logger) gin.HandlerFunc {
 func Recovery(logger *slog.Logger) gin.HandlerFunc {
 	return gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, recovered any) {
 		logger.ErrorContext(c.Request.Context(), "handler panicked",
-			"path", c.FullPath(), "panic", telemetry.LogText(fmt.Sprint(recovered)))
+			"path", telemetry.LogValue(c.FullPath()), "panic", telemetry.LogText(fmt.Sprint(recovered)))
 		response.Error(c, http.StatusInternalServerError, "internal error")
 		c.Abort()
 	})

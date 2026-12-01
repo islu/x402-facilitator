@@ -38,6 +38,9 @@ type settlementEntry struct {
 	done   chan struct{}
 	result payment.SettleResult
 	err    error
+	// reconcile marks a retry of a reconcilable failure: its transaction is
+	// already broadcast, so admission checks meant for new payments are skipped.
+	reconcile bool
 }
 
 func newSettlementLog(ledger payment.Ledger) *settlementLog {
@@ -83,7 +86,9 @@ func canonicalJSON(doc []byte) []byte {
 
 // begin returns the entry for key and whether the caller is the one that must
 // run the settlement. Any other caller waits on the returned entry, which is
-// already finished when the ledger holds the payment's outcome.
+// already finished when the ledger holds the payment's outcome — except a
+// reconcilable failure, which is not a verdict: its retry leads again, marked
+// reconcile.
 //
 // The in-flight check and the ledger lookup happen under one lock, and finish
 // records the outcome before it drops the in-flight entry under the same
@@ -97,6 +102,11 @@ func (l *settlementLog) begin(ctx context.Context, key string) (*settlementEntry
 		return entry, false
 	}
 	outcome, recorded, err := l.ledger.Outcome(ctx, key)
+	if err == nil && recorded && outcome.Failure != nil && outcome.Failure.Reconcilable {
+		entry := &settlementEntry{done: make(chan struct{}), reconcile: true}
+		l.inFlight[key] = entry
+		return entry, true
+	}
 	if err != nil || recorded {
 		// A ledger that cannot be read gives no verdict: answering as if
 		// nothing were recorded could broadcast the payment a second time.
@@ -119,13 +129,19 @@ func (l *settlementLog) begin(ctx context.Context, key string) (*settlementEntry
 // outage before broadcast — is forgotten, so a retry gets a fresh attempt.
 //
 // A reconcilable failure (broadcast, not confirmed in time, and the mechanism
-// can pick it up again) is forgotten too, though it carries a hash: replaying
-// it would tell a payer charged by a late confirmation that the payment never
-// settled. Its retry goes to the mechanism, which waits on the broadcast
-// transaction — kept in the ledger's pending records — instead of sending
-// another, so the retry sees the original hash, settled or still pending. A
-// pending failure the mechanism cannot reconcile is kept and replayed: a retry
-// would broadcast a second transaction.
+// can pick it up again) is kept but not replayed (see begin): replaying it
+// would tell a payer charged by a late confirmation that the payment never
+// settled. Its retry goes to the mechanism, past the rate limit and policy —
+// a quota used up since must not hide a transaction already sent — and the
+// mechanism waits on the broadcast transaction, kept in the ledger's pending
+// records, instead of sending another; the retry sees the original hash,
+// settled or still pending. A pending failure the mechanism cannot reconcile
+// is replayed: a retry would broadcast a second transaction.
+//
+// ponytail: the reconcilable mark lives as long as an outcome
+// (ledger.OutcomeRetention), not as long as the pending record; a retry after
+// it is admitted like a new payment again. Keep it with the pending record if
+// retries that late matter.
 //
 // The error is the ledger's, when it could not record: the waiters already
 // have their answer, but a later retry will not find it.
@@ -141,7 +157,7 @@ func (l *settlementLog) finish(ctx context.Context, key string, entry *settlemen
 	switch {
 	case err == nil:
 		return l.ledger.RecordOutcome(ctx, key, payment.Outcome{Result: result})
-	case errors.As(err, &failed) && failed.Transaction != "" && !failed.Reconcilable:
+	case errors.As(err, &failed) && failed.Transaction != "":
 		return l.ledger.RecordOutcome(ctx, key, payment.Outcome{Failure: failed})
 	default:
 		return nil

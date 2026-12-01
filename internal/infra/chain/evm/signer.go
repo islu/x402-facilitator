@@ -26,6 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rpc"
 	evmmech "github.com/x402-foundation/x402/go/v2/mechanisms/evm"
 
 	"github.com/islu/x402-facilitator/internal/config"
@@ -85,6 +86,9 @@ type Signer struct {
 	nonceMu    sync.Mutex
 	nextNonce  uint64
 	nonceValid bool
+	// reserved holds nonces handed out and not yet broadcast. The node's
+	// pending nonce does not count them, so a resync must skip them.
+	reserved map[uint64]bool
 
 	// pending holds broadcast transactions until their receipt wait ends, so
 	// one that never confirms can be replaced at the same nonce.
@@ -123,13 +127,14 @@ func New(ctx context.Context, network string, cfg Config) (*Signer, error) {
 	}
 
 	return &Signer{
-		cfg:     cfg,
-		key:     key,
-		address: crypto.PubkeyToAddress(key.PublicKey),
-		client:  client,
-		chainID: chainID,
-		network: network,
-		pending: map[common.Hash]*gethtypes.Transaction{},
+		cfg:      cfg,
+		key:      key,
+		address:  crypto.PubkeyToAddress(key.PublicKey),
+		client:   client,
+		chainID:  chainID,
+		network:  network,
+		pending:  map[common.Hash]*gethtypes.Transaction{},
+		reserved: map[uint64]bool{},
 	}, nil
 }
 
@@ -251,16 +256,17 @@ func (s *Signer) SendTransaction(ctx context.Context, to string, data []byte) (s
 
 	signed, err := s.signTx(nonce, toAddress, gasLimit, tip, feeCap, data)
 	if err != nil {
-		s.invalidateNonce()
+		s.releaseNonce(nonce, true)
 		return "", fmt.Errorf("sign transaction: %w", err)
 	}
 
 	if err := s.broadcast(ctx, signed); err != nil {
 		// The reserved nonce was never consumed on-chain (or was consumed by
 		// someone else); resync from the node on the next send.
-		s.invalidateNonce()
+		s.releaseNonce(nonce, true)
 		return "", fmt.Errorf("broadcast transaction: %w", err)
 	}
+	s.releaseNonce(nonce, false)
 
 	s.pendingMu.Lock()
 	s.pending[signed.Hash()] = signed
@@ -273,8 +279,7 @@ func (s *Signer) SendTransaction(ctx context.Context, to string, data []byte) (s
 // came back with an error.
 const broadcastChecks = 3
 
-// broadcast sends signed and reports an error only when the node does not hold
-// it.
+// broadcast sends signed and reports an error only when the node refused it.
 //
 // An error from eth_sendRawTransaction is not proof the transaction was
 // refused: a timeout or a dropped connection can follow the node accepting it.
@@ -286,40 +291,48 @@ const broadcastChecks = 3
 // already know them) and looked up by hash. Either one succeeding means the
 // transaction is out, and the caller gets its hash.
 //
-// Retry: a retry of a payment whose send was confirmed this way replays the
-// recorded outcome, or reconciles against this hash; it never broadcasts
-// again. Hash on failure: none, because the node does not hold the
-// transaction, so a retry starts over.
+// Only the node answering the offer with an error (a JSON-RPC error: nonce too
+// low, insufficient funds) refuses the transaction. Checks that get no answer
+// at all — the node unreachable, ctx spent — prove nothing, so the send counts
+// as out: the receipt wait finds it, or giveUp cancels its nonce and answers
+// whichever way that goes.
+//
+// Retry: a retry of a payment whose send counted as out replays the recorded
+// outcome, or reconciles against this hash; it never broadcasts again. Hash on
+// failure: none, because the node refused the transaction, so a retry starts
+// over.
 func (s *Signer) broadcast(ctx context.Context, signed *gethtypes.Transaction) error {
 	sendErr := s.client.SendTransaction(ctx, signed)
 	if sendErr == nil {
 		return nil
 	}
+	lastErr := sendErr
 	for check := range broadcastChecks {
 		if check > 0 {
 			select {
 			case <-ctx.Done():
-				return sendErr
 			case <-time.After(s.cfg.ReceiptPollInterval):
 			}
 		}
-		if s.nodeHolds(ctx, signed) {
-			slog.WarnContext(ctx, "broadcast reported an error but the node holds the transaction",
-				"network", s.network, "tx", signed.Hash().Hex(), "error", sendErr)
-			return nil
+		if ctx.Err() != nil {
+			break
+		}
+		if _, _, err := s.client.TransactionByHash(ctx, signed.Hash()); err == nil {
+			lastErr = nil
+			break
+		}
+		if lastErr = s.client.SendTransaction(ctx, signed); lastErr == nil || isAlreadyKnown(lastErr) {
+			lastErr = nil
+			break
 		}
 	}
-	return sendErr
-}
-
-// nodeHolds reports whether the node has signed, pooled or mined: found by
-// hash, or accepted (or recognized) when offered again.
-func (s *Signer) nodeHolds(ctx context.Context, signed *gethtypes.Transaction) bool {
-	if _, _, err := s.client.TransactionByHash(ctx, signed.Hash()); err == nil {
-		return true
+	var refused rpc.Error
+	if lastErr != nil && errors.As(lastErr, &refused) {
+		return sendErr
 	}
-	err := s.client.SendTransaction(ctx, signed)
-	return err == nil || isAlreadyKnown(err)
+	slog.WarnContext(ctx, "broadcast reported an error; the node holds the transaction or did not answer",
+		"network", s.network, "tx", signed.Hash().Hex(), "error", sendErr, "last_check_error", lastErr)
+	return nil
 }
 
 // isAlreadyKnown reports a node refusing a transaction because it already
@@ -479,10 +492,12 @@ func (s *Signer) cancel(ctx context.Context, stuck *gethtypes.Transaction) (comm
 	if err != nil {
 		return common.Hash{}, err
 	}
+	// No overCap here: feesPerGas already kept the market under the cap, and
+	// the replacement has to outbid the stuck transaction, whose fee cap may
+	// sit exactly at the maximum (dynamicFees trims to it). So a cancellation
+	// can pay up to 25% over MAX_GAS_PRICE_GWEI, for a plain 21000-gas transfer;
+	// refusing it would leave the nonce blocking every later settlement.
 	tip, feeCap = replacementFees(stuck, tip, feeCap)
-	if err := overCap(feeCap, s.cfg.MaxFeePerGasWei); err != nil {
-		return common.Hash{}, fmt.Errorf("replacement: %w", err)
-	}
 
 	// A plain zero-value transfer to self.
 	signed, err := s.signTx(stuck.Nonce(), s.address, params.TxGas, tip, feeCap, nil)
@@ -674,9 +689,25 @@ func (s *Signer) reserveNonce(ctx context.Context) (uint64, error) {
 		s.nonceValid = true
 	}
 
+	for s.reserved[s.nextNonce] {
+		s.nextNonce++
+	}
+
 	nonce := s.nextNonce
 	s.nextNonce++
+	s.reserved[nonce] = true
 	return nonce, nil
+}
+
+// releaseNonce ends a reservation once its transaction was broadcast or
+// abandoned; resync forces the next reservation to resync with the node.
+func (s *Signer) releaseNonce(nonce uint64, resync bool) {
+	s.nonceMu.Lock()
+	defer s.nonceMu.Unlock()
+	delete(s.reserved, nonce)
+	if resync {
+		s.nonceValid = false
+	}
 }
 
 // invalidateNonce forces the next reservation to resync with the node.

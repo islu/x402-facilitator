@@ -49,7 +49,7 @@ func (s *Service) SettlePayment(ctx context.Context, req payment.Request) (payme
 				"error", telemetry.LogError(recordErr))
 		}
 	}()
-	result, err = s.settle(settleCtx, req)
+	result, err = s.settle(settleCtx, req, entry.reconcile)
 	return result, err
 }
 
@@ -61,29 +61,15 @@ var errSettlementAborted = errors.New("settlement aborted before it reported an 
 //
 // Local policy runs first — the rate limit and the asset allowlist — because
 // once the transaction is broadcast the facilitator has spent gas and the payer
-// may have been charged, whatever happens next.
-func (s *Service) settle(ctx context.Context, req payment.Request) (payment.SettleResult, error) {
+// may have been charged, whatever happens next. A reconcile retry skips it:
+// its transaction is already out, and only the mechanism can say how it ended.
+func (s *Service) settle(ctx context.Context, req payment.Request, reconcile bool) (payment.SettleResult, error) {
 	meta := s.processor.Describe(req)
 
-	if s.rateLimited("settle", meta) {
-		s.logger.WarnContext(ctx, "settle rate limited",
-			"payer", telemetry.LogValue(meta.Payer), "network", telemetry.LogValue(meta.Network))
-		return payment.SettleResult{}, payment.NewSettlementError(
-			payment.ReasonRateLimited, "too many requests for this payer", meta.Payer, meta.Network, "")
-	}
-
-	if reason, message := s.policy.Check(meta); reason != "" {
-		s.metrics.Inc(metricRejected, telemetry.Labels{
-			"network": s.labels.network.label(meta.Network),
-			"reason":  reason,
-		})
-		s.logger.WarnContext(ctx, "settlement refused by policy",
-			"payer", telemetry.LogValue(meta.Payer),
-			"network", telemetry.LogValue(meta.Network),
-			"asset", telemetry.LogValue(meta.Asset),
-			"amount", logAmount(meta.Amount),
-			"reason", reason)
-		return payment.SettleResult{}, payment.NewSettlementError(reason, message, meta.Payer, meta.Network, "")
+	if !reconcile {
+		if err := s.admit(ctx, meta); err != nil {
+			return payment.SettleResult{}, err
+		}
 	}
 
 	s.logger.InfoContext(ctx, "settlement started",
@@ -118,6 +104,33 @@ func (s *Service) settle(ctx context.Context, req payment.Request) (payment.Sett
 	)
 
 	return result, nil
+}
+
+// admit applies the rate limit and policy to a payment not yet broadcast.
+// A refusal echoes the network as the request named it (a v1 alias stays one).
+func (s *Service) admit(ctx context.Context, meta payment.Metadata) error {
+	network := cmp.Or(meta.RequestNetwork, meta.Network)
+	if s.rateLimited("settle", meta) {
+		s.logger.WarnContext(ctx, "settle rate limited",
+			"payer", telemetry.LogValue(meta.Payer), "network", telemetry.LogValue(meta.Network))
+		return payment.NewSettlementError(
+			payment.ReasonRateLimited, "too many requests for this payer", meta.Payer, network, "")
+	}
+
+	if reason, message := s.policy.Check(meta); reason != "" {
+		s.metrics.Inc(metricRejected, telemetry.Labels{
+			"network": s.labels.network.label(meta.Network),
+			"reason":  reason,
+		})
+		s.logger.WarnContext(ctx, "settlement refused by policy",
+			"payer", telemetry.LogValue(meta.Payer),
+			"network", telemetry.LogValue(meta.Network),
+			"asset", telemetry.LogValue(meta.Asset),
+			"amount", logAmount(meta.Amount),
+			"reason", reason)
+		return payment.NewSettlementError(reason, message, meta.Payer, network, "")
+	}
+	return nil
 }
 
 func (s *Service) recordSettleFailure(ctx context.Context, meta payment.Metadata, err error) {

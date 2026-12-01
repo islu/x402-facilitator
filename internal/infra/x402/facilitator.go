@@ -72,6 +72,8 @@ func NewProcessor(
 	// settlement waits on the transaction already broadcast instead of sending
 	// another. The v1 schemes keep no pending state in this SDK version.
 	pending := pendingStore{ledger: ledger}
+	caip2 := map[string]string{}
+	onchain := make([]onchainFailures, 0, len(svmSigners))
 
 	for _, network := range cfg.EVMNetworks {
 		signer, ok := evmSigners[network.Network]
@@ -93,6 +95,7 @@ func NewProcessor(
 		facilitator.Register(networks, upto)
 
 		if network.V1Alias != "" {
+			caip2[network.V1Alias] = network.Network
 			facilitator.RegisterV1([]x402sdk.Network{x402sdk.Network(network.V1Alias)},
 				exactevmv1.NewExactEvmSchemeV1(signer, &exactevmv1.ExactEvmSchemeV1Config{
 					EIP6492AllowedFactories: cfg.EIP6492AllowedFactories,
@@ -121,7 +124,9 @@ func NewProcessor(
 		exact := exactsvm.NewExactSvmScheme(signer, &exactsvm.Config{SettlementCache: cache})
 		exact.SetPendingSettlementStore(pending)
 		facilitator.Register([]x402sdk.Network{x402sdk.Network(network.Network)}, exact)
+		onchain = append(onchain, signer)
 		if network.V1Alias != "" {
+			caip2[network.V1Alias] = network.Network
 			facilitator.RegisterV1([]x402sdk.Network{x402sdk.Network(network.V1Alias)},
 				exactsvmv1.NewExactSvmSchemeV1(signer, cache))
 		}
@@ -133,21 +138,6 @@ func NewProcessor(
 		)
 	}
 
-	onchain := make([]onchainFailures, 0, len(svmSigners))
-	for _, signer := range svmSigners {
-		onchain = append(onchain, signer)
-	}
-	caip2 := map[string]string{}
-	for _, n := range cfg.EVMNetworks {
-		if n.V1Alias != "" {
-			caip2[n.V1Alias] = n.Network
-		}
-	}
-	for _, n := range cfg.SVMNetworks {
-		if n.V1Alias != "" {
-			caip2[n.V1Alias] = n.Network
-		}
-	}
 	return &Processor{facilitator: facilitator, ledger: ledger, caip2: caip2, onchain: onchain}
 }
 
@@ -196,14 +186,28 @@ func (p *Processor) Settle(ctx context.Context, req payment.Request) (payment.Se
 // the resource server to wait for a payment that will never arrive. The payer
 // was not charged. The pending entry is dropped and the failure reported with
 // its signature, which the settlement log then replays to retries.
+//
+// The v1 scheme already reports a failed confirmation as final; its recorded
+// failure is only taken, so the signer does not keep it for the process
+// lifetime.
 func (p *Processor) onchainFailure(ctx context.Context, err error) error {
 	var settleErr *x402sdk.SettleError
-	if !errors.As(err, &settleErr) || settleErr.ErrorReason != x402sdk.ErrSettlementPending {
+	if !errors.As(err, &settleErr) {
 		return nil
 	}
 	signature, sigErr := solana.SignatureFromBase58(settleErr.Transaction)
 	if sigErr != nil {
 		return nil // not a Solana transaction
+	}
+	switch settleErr.ErrorReason {
+	case x402sdk.ErrSettlementPending:
+	case exactsvmv1.ErrTransactionConfirmationFailed:
+		for _, signer := range p.onchain {
+			signer.TakeOnchainFailure(signature)
+		}
+		return nil
+	default:
+		return nil
 	}
 	for _, signer := range p.onchain {
 		if msg, ok := signer.TakeOnchainFailure(signature); ok {

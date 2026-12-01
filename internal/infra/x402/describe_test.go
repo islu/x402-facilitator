@@ -29,11 +29,12 @@ func Test_Describe(t *testing.T) {
 			}`,
 			requirements: `{"scheme": "exact", "network": "eip155:84532", "amount": "1000"}`,
 			want: payment.Metadata{
-				Version: 2,
-				Scheme:  "exact",
-				Network: "eip155:84532",
-				Amount:  big.NewInt(1000),
-				Payer:   "0xabc",
+				Version:        2,
+				Scheme:         "exact",
+				Network:        "eip155:84532",
+				RequestNetwork: "eip155:84532",
+				Amount:         big.NewInt(1000),
+				Payer:          "0xabc",
 			},
 		},
 		{
@@ -48,11 +49,12 @@ func Test_Describe(t *testing.T) {
 			}`,
 			requirements: `{"scheme": "exact", "network": "base-sepolia", "maxAmountRequired": "2500"}`,
 			want: payment.Metadata{
-				Version: 1,
-				Scheme:  "exact",
-				Network: "eip155:84532", // reported by its CAIP-2 network
-				Amount:  big.NewInt(2500),
-				Payer:   "0xdef",
+				Version:        1,
+				Scheme:         "exact",
+				Network:        "eip155:84532", // reported by its CAIP-2 network
+				RequestNetwork: "base-sepolia",
+				Amount:         big.NewInt(2500),
+				Payer:          "0xdef",
 			},
 		},
 		{
@@ -63,11 +65,12 @@ func Test_Describe(t *testing.T) {
 			}`,
 			requirements: `{"scheme": "upto", "network": "eip155:8453", "amount": "50"}`,
 			want: payment.Metadata{
-				Version: 2,
-				Scheme:  "upto",
-				Network: "eip155:8453",
-				Amount:  big.NewInt(50),
-				Payer:   "0x123",
+				Version:        2,
+				Scheme:         "upto",
+				Network:        "eip155:8453",
+				RequestNetwork: "eip155:8453",
+				Amount:         big.NewInt(50),
+				Payer:          "0x123",
 			},
 		},
 		{
@@ -77,10 +80,11 @@ func Test_Describe(t *testing.T) {
 			payload:      `{"x402Version": 2, "payload": {"transaction": "AQAAA"}}`,
 			requirements: `{"scheme": "exact", "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", "amount": "10"}`,
 			want: payment.Metadata{
-				Version: 2,
-				Scheme:  "exact",
-				Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
-				Amount:  big.NewInt(10),
+				Version:        2,
+				Scheme:         "exact",
+				Network:        "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+				RequestNetwork: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+				Amount:         big.NewInt(10),
 			},
 		},
 		{
@@ -94,10 +98,11 @@ func Test_Describe(t *testing.T) {
 			payload:      `{"x402Version": 2, "payload": {"authorization": {"from": "0xabc"}}}`,
 			requirements: `{"scheme": "exact", "network": "eip155:1", "amount": "1e18"}`,
 			want: payment.Metadata{
-				Version: 2,
-				Scheme:  "exact",
-				Network: "eip155:1",
-				Payer:   "0xabc",
+				Version:        2,
+				Scheme:         "exact",
+				Network:        "eip155:1",
+				RequestNetwork: "eip155:1",
+				Payer:          "0xabc",
 			},
 		},
 		{
@@ -105,10 +110,11 @@ func Test_Describe(t *testing.T) {
 			payload:      `{"x402Version": 2, "payload": {"authorization": {"from": 42}}}`,
 			requirements: `{"scheme": "exact", "network": "eip155:1", "amount": "1"}`,
 			want: payment.Metadata{
-				Version: 2,
-				Scheme:  "exact",
-				Network: "eip155:1",
-				Amount:  big.NewInt(1),
+				Version:        2,
+				Scheme:         "exact",
+				Network:        "eip155:1",
+				RequestNetwork: "eip155:1",
+				Amount:         big.NewInt(1),
 			},
 		},
 		{
@@ -116,10 +122,11 @@ func Test_Describe(t *testing.T) {
 			payload:      `{"authorization": {"from": "0xabc"}}`,
 			requirements: `{"scheme": "exact", "network": "eip155:1", "amount": "1"}`,
 			want: payment.Metadata{
-				Scheme:  "exact",
-				Network: "eip155:1",
-				Amount:  big.NewInt(1),
-				Payer:   "0xabc",
+				Scheme:         "exact",
+				Network:        "eip155:1",
+				RequestNetwork: "eip155:1",
+				Amount:         big.NewInt(1),
+				Payer:          "0xabc",
 			},
 		},
 		{
@@ -147,10 +154,11 @@ func Test_Describe(t *testing.T) {
 			payload:      `{"x402Version": 2}`,
 			requirements: `{"network": "eip155:1", "asset": "0xAAA", "Asset": "0xBBB", "amount": "1"}`,
 			want: payment.Metadata{
-				Version: 2,
-				Network: "eip155:1",
-				Asset:   "0xbbb",
-				Amount:  big.NewInt(1),
+				Version:        2,
+				Network:        "eip155:1",
+				RequestNetwork: "eip155:1",
+				Asset:          "0xbbb",
+				Amount:         big.NewInt(1),
 			},
 		},
 		{
@@ -160,9 +168,10 @@ func Test_Describe(t *testing.T) {
 			payload:      `{"x402Version": 1}`,
 			requirements: `{"network": "base-sepolia", "amount": "1000", "maxAmountRequired": "1"}`,
 			want: payment.Metadata{
-				Version: 1,
-				Network: "eip155:84532",
-				Amount:  big.NewInt(1),
+				Version:        1,
+				Network:        "eip155:84532",
+				RequestNetwork: "eip155:84532",
+				Amount:         big.NewInt(1),
 			},
 		},
 		{
@@ -172,9 +181,10 @@ func Test_Describe(t *testing.T) {
 			payload:      `{"x402Version": 1}`,
 			requirements: `{"network": "unknown-chain", "maxAmountRequired": "1"}`,
 			want: payment.Metadata{
-				Version: 1,
-				Network: "unknown-chain",
-				Amount:  big.NewInt(1),
+				Version:        1,
+				Network:        "unknown-chain",
+				RequestNetwork: "unknown-chain",
+				Amount:         big.NewInt(1),
 			},
 		},
 		{
@@ -205,4 +215,17 @@ func Test_Describe(t *testing.T) {
 			assert.Zero(t, tc.want.Amount.Cmp(got.Amount), "amount: want %s, got %s", tc.want.Amount, got.Amount)
 		})
 	}
+}
+
+// Aliases are v1 names. A v2 network is CAIP-2 already, even one an operator's
+// alias map lists as an alias (EVM_V1_ALIASES=eip155:8453=eip155:84532).
+func Test_Describe_V2NetworkIsNotAnAlias(t *testing.T) {
+	p := &Processor{caip2: map[string]string{"eip155:84532": "eip155:8453"}}
+
+	meta := p.Describe(payment.Request{
+		Payload:      []byte(`{"x402Version": 2}`),
+		Requirements: []byte(`{"scheme": "exact", "network": "eip155:84532", "amount": "1"}`),
+	})
+
+	assert.Equal(t, "eip155:84532", meta.Network)
 }

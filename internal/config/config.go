@@ -485,13 +485,14 @@ func envBool(name string, fallback bool) (bool, error) {
 }
 
 // validProxy reports whether entry is an IP address or CIDR range, the forms
-// gin's SetTrustedProxies accepts.
+// gin's SetTrustedProxies accepts. A zoned IPv6 address (fe80::1%eth0) parses
+// here but not in gin, which then drops the whole list.
 func validProxy(entry string) bool {
 	if _, err := netip.ParsePrefix(entry); err == nil {
 		return true
 	}
-	_, err := netip.ParseAddr(entry)
-	return err == nil
+	addr, err := netip.ParseAddr(entry)
+	return err == nil && addr.Zone() == ""
 }
 
 func envDuration(name string, fallback time.Duration) (time.Duration, error) {

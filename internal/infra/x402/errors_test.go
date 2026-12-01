@@ -8,6 +8,7 @@ import (
 
 	solana "github.com/gagliardetto/solana-go"
 	exactsvm "github.com/x402-foundation/x402/go/v2/mechanisms/svm/exact/facilitator"
+	exactsvmv1 "github.com/x402-foundation/x402/go/v2/mechanisms/svm/exact/v1/facilitator"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -199,6 +200,17 @@ func Test_onchainFailure(t *testing.T) {
 	t.Run("a transaction still unconfirmed stays pending", func(t *testing.T) {
 		p := &Processor{ledger: ledger.NewMemory(), onchain: []onchainFailures{fakeOnchain{}}}
 		assert.NoError(t, p.onchainFailure(context.Background(), pendingErr))
+	})
+
+	// v1 already answers a failed confirmation as final; the signer's record of
+	// it must still be taken, or it stays for the process lifetime.
+	t.Run("a v1 confirmation failure is taken, not overridden", func(t *testing.T) {
+		onchain := fakeOnchain{sig: "failed on-chain"}
+		p := &Processor{ledger: ledger.NewMemory(), onchain: []onchainFailures{onchain}}
+		v1 := x402sdk.NewSettleError(exactsvmv1.ErrTransactionConfirmationFailed, "payer", "solana-devnet", sig.String(), "")
+
+		require.NoError(t, p.onchainFailure(context.Background(), v1))
+		assert.Empty(t, onchain)
 	})
 
 	t.Run("an EVM hash is not a Solana signature", func(t *testing.T) {

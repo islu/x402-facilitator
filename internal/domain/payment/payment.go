@@ -31,6 +31,9 @@ type Metadata struct {
 	// Network is the CAIP-2 identifier, also for a v1 payment that names its
 	// network by the legacy alias, so policy, quotas and metrics see one name.
 	Network string
+	// RequestNetwork is the network as the request names it, echoed in the
+	// facilitator's own refusals: a v1 payment keeps its alias on the wire.
+	RequestNetwork string
 	// Asset is the token the requirements ask for (an ERC-20 contract or an
 	// SPL mint), hex addresses lowercased. Empty if absent.
 	Asset string

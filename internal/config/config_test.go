@@ -409,6 +409,16 @@ func Test_Load_Errors(t *testing.T) {
 			},
 			wantErr: "TRUSTED_PROXIES",
 		},
+		{
+			// gin cannot parse a zone, and would then drop the whole list.
+			name: "a zoned IPv6 trusted proxy",
+			env: map[string]string{
+				"EVM_RPC_URLS":    "eip155:84532=https://sepolia.base.org",
+				"EVM_PRIVATE_KEY": "0xabc",
+				"TRUSTED_PROXIES": "fe80::1%eth0,10.0.0.0/8",
+			},
+			wantErr: "TRUSTED_PROXIES",
+		},
 	}
 
 	for _, tt := range tests {

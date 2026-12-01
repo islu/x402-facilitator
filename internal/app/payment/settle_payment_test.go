@@ -17,6 +17,7 @@ import (
 
 	"github.com/islu/x402-facilitator/internal/domain/payment"
 	"github.com/islu/x402-facilitator/internal/domain/telemetry"
+	mocks "github.com/islu/x402-facilitator/internal/mocks/domain"
 )
 
 func Test_SettlePayment(t *testing.T) {
@@ -436,4 +437,48 @@ func Test_SettlePayment_UnreadableLedgerDoesNotSettle(t *testing.T) {
 	require.ErrorContains(t, err, "ledger unreachable")
 	var failed *payment.SettlementError
 	assert.NotErrorAs(t, err, &failed, "a system error, not a verdict on the payment")
+}
+
+// A reconcile retry's transaction is already out: a quota used up since must
+// not answer rate_limited with no hash for a payer the transaction charged.
+func Test_SettlePayment_ReconcileSkipsAdmission(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	deps := newServiceDeps(ctrl)
+	limiter := &countingLimiter{remaining: 1}
+	deps.limiter = limiter
+	settled := payment.SettleResult{Success: true, Transaction: "0xdead", Network: testNetwork, Payer: testPayer}
+	gomock.InOrder(
+		deps.processor.EXPECT().Settle(gomock.Any(), gomock.Any()).Return(payment.SettleResult{}, reconcilableErr()),
+		deps.processor.EXPECT().Settle(gomock.Any(), gomock.Any()).Return(settled, nil),
+	)
+	svc := newService(deps)
+	req := evmRequest(t, "1000")
+
+	_, err := svc.SettlePayment(context.Background(), req)
+	require.Error(t, err)
+	limiter.remaining = 0 // verifications used the quota up meanwhile
+
+	result, err := svc.SettlePayment(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, settled, result)
+}
+
+// The facilitator's own refusal names the network as the request did, as the
+// mechanism's answers do: a v1 payment keeps its alias.
+func Test_SettlePayment_RefusalEchoesRequestNetwork(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	deps := newServiceDeps(ctrl)
+	deps.limiter = &countingLimiter{remaining: 0}
+	processor := mocks.NewMockProcessor(ctrl)
+	processor.EXPECT().Describe(gomock.Any()).Return(payment.Metadata{
+		Version: 1, Network: testNetwork, RequestNetwork: "base-sepolia", Payer: testPayer,
+	})
+	deps.processor = processor
+
+	_, err := newService(deps).SettlePayment(context.Background(), evmRequest(t, "1000"))
+
+	var failed *payment.SettlementError
+	require.ErrorAs(t, err, &failed)
+	assert.Equal(t, payment.ReasonRateLimited, failed.Reason)
+	assert.Equal(t, "base-sepolia", failed.Network)
 }

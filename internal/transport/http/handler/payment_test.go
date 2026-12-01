@@ -307,9 +307,14 @@ func Test_Verify_ForwardsDocumentsVerbatim(t *testing.T) {
 	post(t, router, "/verify", validBody)
 
 	// Byte for byte: a re-encode would reorder keys and drop the spacing.
-	require.NotEmpty(t, seen.Payload)
-	assert.Contains(t, validBody, string(seen.Payload))
-	assert.Contains(t, validBody, string(seen.Requirements))
+	// json.RawMessage keeps each document's bytes as they appear in the body.
+	var want struct {
+		PaymentPayload      json.RawMessage `json:"paymentPayload"`
+		PaymentRequirements json.RawMessage `json:"paymentRequirements"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(validBody), &want))
+	assert.Equal(t, string(want.PaymentPayload), string(seen.Payload))
+	assert.Equal(t, string(want.PaymentRequirements), string(seen.Requirements))
 }
 
 func Test_Supported(t *testing.T) {

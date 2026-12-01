@@ -209,6 +209,33 @@ func TestEVMStuckSettlementIsCancelled(t *testing.T) {
 	assert.Equal(t, int64(20000), s.chain.balance(s.token, s.payTo))
 }
 
+// A fee cap trimmed to MAX_GAS_PRICE_GWEI leaves a cancellation no room under
+// the cap to outbid it. It must still be sent, or the stuck nonce blocks every
+// later settlement until fees fall.
+func TestEVMStuckSettlementAtTheFeeCapIsCancelled(t *testing.T) {
+	t.Parallel()
+	const maxGwei = 30
+	s, f := newEVMSetup(t, "RECEIPT_TIMEOUT=2s", fmt.Sprintf("MAX_GAS_PRICE_GWEI=%d", maxGwei))
+	// base + tip fits under 30 gwei, tip + 2×base does not: the cap is trimmed.
+	s.chain.do(nil, "anvil_setNextBlockBaseFeePerGas", hexutil.EncodeBig(big.NewInt(20e9)))
+	s.chain.mine()
+	body := s.pay("10000")
+
+	s.chain.setAutomine(false)
+	answer := f.settleAsync(body)
+	payment := s.chain.pooled(s.facilitator, s.token)
+	s.chain.pooled(s.facilitator, s.facilitator) // the cancellation replaced it
+	s.chain.mine()
+
+	settled := answer()
+	require.False(t, settled.Success)
+	assert.Equal(t, exactevm.ErrTransactionFailed, settled.ErrorReason)
+	assert.True(t, strings.EqualFold(payment.Hex(), settled.Transaction))
+	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator), "nonce consumed by the cancellation")
+	assert.Equal(t, int64(1_000_000), s.chain.balance(s.token, s.buyer))
+	assert.Equal(t, false, s.chain.tokenCall(s.token, "authorizationState", s.buyer, authorizationNonce(t, body)))
+}
+
 // The node accepting a cancellation does not settle the race: a block builder
 // that already holds the original payment can still mine it. The payer is then
 // charged, so the caller must hear that the payment settled.
@@ -329,7 +356,7 @@ func TestEVMPendingSettlementLandsBeforeTheRetry(t *testing.T) {
 func TestEVMBroadcastErrorAfterAcceptance(t *testing.T) {
 	t.Parallel()
 	s, env := prepareEVM(t)
-	node := newLossyRPC(t, s.chain.url)
+	node := newLossyRPC(t, s.chain.url, false)
 	f := startFacilitator(t, append(env, "EVM_RPC_URLS="+evmNetwork+"="+node.URL)...)
 	body := s.pay("10000")
 
@@ -345,16 +372,39 @@ func TestEVMBroadcastErrorAfterAcceptance(t *testing.T) {
 	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator))
 }
 
+// The send's reply is lost and every check after it gets no answer either:
+// nothing proves the node refused the transaction, so its hash must be kept —
+// the receipt wait then finds the payment that charged the payer.
+func TestEVMBroadcastChecksUnanswered(t *testing.T) {
+	t.Parallel()
+	s, env := prepareEVM(t)
+	node := newLossyRPC(t, s.chain.url, true)
+	f := startFacilitator(t, append(env, "EVM_RPC_URLS="+evmNetwork+"="+node.URL)...)
+	body := s.pay("10000")
+
+	settled := f.settle(body)
+	require.Equal(t, 1, node.lost(), "the send's reply was lost")
+	require.True(t, settled.Success, settled.ErrorReason)
+	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator), "gas paid once")
+	assert.Equal(t, int64(10000), s.chain.balance(s.token, s.payTo))
+	assert.Equal(t, true, s.chain.tokenCall(s.token, "authorizationState", s.buyer, authorizationNonce(t, body)))
+
+	assert.Equal(t, settled, f.settle(body))
+	assert.Equal(t, uint64(1), s.chain.nonce(s.facilitator))
+}
+
 // lossyRPC forwards JSON-RPC to a node, but answers the first
 // eth_sendRawTransaction with an error after the node has accepted it, the way
-// a reply lost to a timeout looks to the caller.
+// a reply lost to a timeout looks to the caller. When silent, every send and
+// lookup by hash after that gets no JSON-RPC answer at all (a 502), the way an
+// unreachable node looks.
 type lossyRPC struct {
 	*httptest.Server
 	mu    sync.Mutex
 	sends int
 }
 
-func newLossyRPC(t *testing.T, upstream string) *lossyRPC {
+func newLossyRPC(t *testing.T, upstream string, silent bool) *lossyRPC {
 	t.Helper()
 	p := &lossyRPC{}
 	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -375,9 +425,14 @@ func newLossyRPC(t *testing.T, upstream string) *lossyRPC {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
 		}
-		if json.Unmarshal(body, &call) == nil && call.Method == "eth_sendRawTransaction" && p.drop() {
+		_ = json.Unmarshal(body, &call)
+		switch {
+		case call.Method == "eth_sendRawTransaction" && p.drop():
 			reply = []byte(`{"jsonrpc":"2.0","id":` + string(call.ID) +
 				`,"error":{"code":-32000,"message":"upstream request timeout"}}`)
+		case silent && (call.Method == "eth_sendRawTransaction" || call.Method == "eth_getTransactionByHash"):
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(reply)

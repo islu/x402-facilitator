@@ -29,7 +29,8 @@ var payerPaths = [][]string{
 // It is forgiving: a document it cannot read still reaches the mechanism,
 // which rejects it with a precise reason. The requirements document wins over
 // the payload's copy of the same field, since settlement is measured against
-// it. A v1 network alias is reported as its CAIP-2 network.
+// it. A v1 network alias is reported as its CAIP-2 network, and kept as
+// RequestNetwork.
 func (p *Processor) Describe(req payment.Request) payment.Metadata {
 	version, _ := types.DetectVersion(req.Payload)
 
@@ -61,12 +62,17 @@ func (p *Processor) Describe(req payment.Request) payment.Metadata {
 	root := decodeObject(req.Payload)
 	inner, _ := root["payload"].(map[string]any)
 
+	canonical := network
+	if version == 1 { // aliases are v1 names; a v2 network is already CAIP-2
+		canonical = cmp.Or(p.caip2[network], network)
+	}
 	meta := payment.Metadata{
-		Version: version,
-		Scheme:  scheme,
-		Network: cmp.Or(p.caip2[network], network),
-		Asset:   payment.NormalizeAddress(asset),
-		Payer:   payment.NormalizeAddress(lookupPayer(inner, root)),
+		Version:        version,
+		Scheme:         scheme,
+		Network:        canonical,
+		RequestNetwork: network,
+		Asset:          payment.NormalizeAddress(asset),
+		Payer:          payment.NormalizeAddress(lookupPayer(inner, root)),
 	}
 	if parsed, ok := new(big.Int).SetString(amount, 10); ok {
 		meta.Amount = parsed

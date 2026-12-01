@@ -111,6 +111,19 @@ func Test_ConfirmTransaction(t *testing.T) {
 		assert.False(t, ok, "read once")
 	})
 
+	// A processed block can be skipped, its failure with it.
+	t.Run("a failure seen only at processed is not a verdict", func(t *testing.T) {
+		s := statusRPC(t, `{"slot":1,"confirmations":null,"err":{"InstructionError":[0,"Custom"]},"confirmationStatus":"processed"}`)
+
+		err := s.ConfirmTransaction(context.Background(), signature, "")
+
+		require.Error(t, err)
+		var onchain *svmmech.TransactionOnchainFailureError
+		assert.NotErrorAs(t, err, &onchain)
+		_, ok := s.TakeOnchainFailure(signature)
+		assert.False(t, ok)
+	})
+
 	// Not final: the transaction may still land.
 	t.Run("an unseen transaction times out without a verdict", func(t *testing.T) {
 		s := statusRPC(t, `null`)
