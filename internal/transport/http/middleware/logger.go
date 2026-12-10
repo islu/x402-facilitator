@@ -23,7 +23,7 @@ func RequestLogger(logger *slog.Logger) gin.HandlerFunc {
 
 		attrs := []slog.Attr{
 			slog.String("method", c.Request.Method),
-			slog.String("path", c.FullPath()),
+			slog.String("path", telemetry.LogValue(c.FullPath())),
 			slog.Int("status", c.Writer.Status()),
 			slog.Duration("duration", time.Since(start)),
 		}
